@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,7 +18,61 @@ import '../services/office_launcher_service.dart';
 import '../services/webview_environment_service.dart';
 
 class WebViewScreen extends StatefulWidget {
-  const WebViewScreen({super.key});
+  const WebViewScreen({
+    super.key,
+    @visibleForTesting this.testWebViewBuilder,
+    @visibleForTesting this.initialLoadingForTest,
+    @visibleForTesting this.initialErrorForTest,
+  });
+
+  /// Test-only hook allowing headless visual E2E tests to render the exact
+  /// [WebViewScreen] chrome, dialogs, overlays, and rebuild boundaries without
+  /// spawning a native Win32 WebView2 HWND. Always `null` in production.
+  @visibleForTesting
+  final Widget Function(BuildContext context)? testWebViewBuilder;
+
+  @visibleForTesting
+  final bool? initialLoadingForTest;
+
+  @visibleForTesting
+  final String? initialErrorForTest;
+
+  /// Computes an exponential backoff delay with randomized jitter to prevent
+  /// synchronized retry storms ("thundering herd") when hundreds/thousands of
+  /// exam participants hit a busy server simultaneously.
+  @visibleForTesting
+  static Duration computeAutoRetryDelay(
+    int attempt, {
+    double jitterFraction = 0.5,
+  }) {
+    final clampedJitter = jitterFraction.clamp(0.0, 1.0);
+    final baseMs = attempt <= 1 ? 1500 : 3500;
+    final spreadMs = attempt <= 1 ? 1500 : 2500;
+    return Duration(milliseconds: baseMs + (spreadMs * clampedJitter).round());
+  }
+
+  /// Filters noisy WebView `console.log` spam out of production disk logs while
+  /// keeping warnings/errors in release mode and all logs in debug/dev mode.
+  @visibleForTesting
+  static bool shouldLogWebViewConsole(
+    ConsoleMessageLevel level, {
+    required bool isDebugOrDev,
+  }) {
+    if (isDebugOrDev) return true;
+    return level == ConsoleMessageLevel.ERROR ||
+        level == ConsoleMessageLevel.WARNING;
+  }
+
+  /// Avoids firing duplicate `/Violation/record` POSTs to the exam server:
+  /// only run the direct Dart HTTP fallback if the in-page JS bridge failed
+  /// or the app is paused/backgrounded where JS execution may be suspended.
+  @visibleForTesting
+  static bool shouldSendDirectViolationFallback({
+    required bool jsBridgeSucceeded,
+    required bool isAppPaused,
+  }) {
+    return !jsBridgeSucceeded || isAppPaused;
+  }
 
   @override
   State<WebViewScreen> createState() => _WebViewScreenState();
@@ -33,11 +88,42 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   String? _preferredCameraDeviceId;
   final KioskSecurityService _kioskService = KioskSecurityService();
   final AssessmentDetector _detector = AssessmentDetector();
+  final Random _retryRandom = Random();
+  HttpClient? _violationHttpClient;
+  AppLifecycleState _appLifecycleState = AppLifecycleState.resumed;
 
-  bool _isLoading = true;
-  double _loadProgress = 0.0;
-  bool _hasError = false;
-  String _errorMessage = '';
+  // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+  // Keep loading, progress, elapsed seconds, and error state in localized ValueNotifiers
+  // so watchdog ticks and WebView load progress NEVER rebuild the top bar or InAppWebView.
+  late final ValueNotifier<bool> _isLoadingNotifier;
+  final ValueNotifier<double> _loadProgressNotifier = ValueNotifier<double>(0.0);
+  late final ValueNotifier<bool> _hasErrorNotifier;
+  late final ValueNotifier<String> _errorMessageNotifier;
+  final ValueNotifier<int> _loadingElapsedSecondsNotifier = ValueNotifier<int>(0);
+  late final Listenable _loadingOverlayListenable;
+  late final Listenable _errorOverlayListenable;
+
+  bool get _isLoading => _isLoadingNotifier.value;
+  set _isLoading(bool val) => _isLoadingNotifier.value = val;
+
+  double get _loadProgress => _loadProgressNotifier.value;
+  set _loadProgress(double val) => _loadProgressNotifier.value = val;
+
+  bool get _hasError => _hasErrorNotifier.value;
+  set _hasError(bool val) => _hasErrorNotifier.value = val;
+
+  String get _errorMessage => _errorMessageNotifier.value;
+  set _errorMessage(String val) => _errorMessageNotifier.value = val;
+
+  int get _loadingElapsedSeconds => _loadingElapsedSecondsNotifier.value;
+  set _loadingElapsedSeconds(int val) => _loadingElapsedSecondsNotifier.value = val;
+
+  // Cached WebView creation objects (rebuilt only when _webViewRebuildKey or dev inspectability changes)
+  int? _cachedConfigRebuildKey;
+  bool? _cachedConfigInspectable;
+  UnmodifiableListView<UserScript>? _cachedInitialUserScripts;
+  InAppWebViewSettings? _cachedInitialSettings;
+
   bool _hasLoadedSuccessfully = false;
   int _autoRetryCount = 0;
   String? _lastRequestedUrl;
@@ -45,7 +131,6 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   int _processFailRebuilds = 0;
   DateTime? _lastProcessFailRebuild;
   Timer? _loadingWatchdogTimer;
-  int _loadingElapsedSeconds = 0;
 
   final FocusNode _keyboardFocusNode = FocusNode();
   bool _isSupervisorDialogOpen = false;
@@ -73,14 +158,33 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   @override
   void initState() {
     super.initState();
+    _isLoadingNotifier = ValueNotifier<bool>(widget.initialLoadingForTest ?? true);
+    _hasErrorNotifier = ValueNotifier<bool>(widget.initialErrorForTest != null);
+    _errorMessageNotifier = ValueNotifier<String>(widget.initialErrorForTest ?? '');
+    _loadingOverlayListenable = Listenable.merge([
+      _isLoadingNotifier,
+      _loadProgressNotifier,
+      _loadingElapsedSecondsNotifier,
+    ]);
+    _errorOverlayListenable = Listenable.merge([
+      _hasErrorNotifier,
+      _errorMessageNotifier,
+    ]);
+
     WidgetsBinding.instance.addObserver(this);
-    _requestInitialPermissions();
     _detector.onSupervisorRequested = _showSupervisorDialog;
     _detector.onDomReady = _handleDomReady;
     _detector.onExternalOrOfficeUrlRequested = _handleJsExternalOrOfficeUrl;
     _kioskService.onRefreshRequested = _handleRefresh;
     _kioskService.onViolationDetected = _handleKioskViolation;
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
+
+    if (widget.testWebViewBuilder != null) {
+      _isWebViewEnvReady = true;
+      return;
+    }
+
+    _requestInitialPermissions();
     if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       windowManager.addListener(this);
     }
@@ -248,7 +352,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   void dispose() {
     _stopLoadingWatchdog();
     WidgetsBinding.instance.removeObserver(this);
-    if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
+    if (widget.testWebViewBuilder == null &&
+        !kIsWeb &&
+        (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       windowManager.removeListener(this);
     }
     _kioskService.onRefreshRequested = null;
@@ -257,6 +363,13 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     _detector.onSupervisorRequested = null;
     _detector.onDomReady = null;
     _detector.onExternalOrOfficeUrlRequested = null;
+    _violationHttpClient?.close(force: true);
+    _violationHttpClient = null;
+    _isLoadingNotifier.dispose();
+    _loadProgressNotifier.dispose();
+    _hasErrorNotifier.dispose();
+    _errorMessageNotifier.dispose();
+    _loadingElapsedSecondsNotifier.dispose();
     _keyboardFocusNode.dispose();
     super.dispose();
   }
@@ -272,14 +385,12 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       _detector.evaluateUrl(cleanUrl);
     }
     if (_isLoading || _loadProgress < 1.0) {
-      setState(() {
-        _isLoading = false;
-        _loadProgress = 1.0;
-        if (isValid && !_hasError) {
-          _hasLoadedSuccessfully = true;
-          _autoRetryCount = 0;
-        }
-      });
+      _isLoading = false;
+      _loadProgress = 1.0;
+      if (isValid && !_hasError) {
+        _hasLoadedSuccessfully = true;
+        _autoRetryCount = 0;
+      }
     }
     _stopLoadingWatchdog();
   }
@@ -320,9 +431,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           return;
         }
 
-        setState(() {
-          _loadingElapsedSeconds++;
-        });
+        _loadingElapsedSeconds++;
 
         final controller = _webViewController;
         if (controller == null) {
@@ -338,57 +447,53 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           // Never drop to a blank #2B2B2B screen; if still null after 28s, show actionable recovery overlay
           if (_loadingElapsedSeconds >= 28) {
             timer.cancel();
-            setState(() {
-              _isLoading = false;
-              _hasError = true;
-              _errorMessage =
-                  'Komponen tampilan WebView membutuhkan waktu lebih lama untuk dimuat di perangkat ini. '
-                  'Silakan klik "Coba Lagi" atau tombol "Refresh" di pojok kiri atas.';
-            });
+            _isLoading = false;
+            _hasError = true;
+            _errorMessage =
+                'Komponen tampilan WebView membutuhkan waktu lebih lama untuk dimuat di perangkat ini. '
+                'Silakan klik "Coba Lagi" atau tombol "Refresh" di pojok kiri atas.';
           }
           return;
         }
 
-        // Poll actual DOM readiness every 1 second without aborting in-flight navigations
-        try {
-          final currentUri = await controller.getUrl();
-          final currentUrlStr = currentUri?.toString().trim() ?? '';
-          final isValidUrl = currentUrlStr.isNotEmpty &&
-              currentUrlStr != 'about:blank' &&
-              (currentUrlStr.startsWith('http://') || currentUrlStr.startsWith('https://'));
+        // Avoid WebView2 IPC contention during the first 2s of initial load; poll DOM readiness every 2s afterward.
+        if (_loadingElapsedSeconds >= 3 && (_loadingElapsedSeconds % 2 == 1 || _loadingElapsedSeconds == 8)) {
+          try {
+            final currentUri = await controller.getUrl();
+            final currentUrlStr = currentUri?.toString().trim() ?? '';
+            final isValidUrl = currentUrlStr.isNotEmpty &&
+                currentUrlStr != 'about:blank' &&
+                (currentUrlStr.startsWith('http://') || currentUrlStr.startsWith('https://'));
 
-          if (isValidUrl) {
-            final readyStateObj = await controller.evaluateJavascript(source: 'document.readyState');
-            final readyState = (readyStateObj?.toString() ?? '').replaceAll('"', '').trim().toLowerCase();
-            if (readyState == 'interactive' || readyState == 'complete') {
-              debugPrint('[WebViewScreen] Watchdog confirmed DOM readyState=$readyState for $currentUrlStr; dismissing overlay');
-              _handleDomReady(currentUrlStr);
-              return;
+            if (isValidUrl) {
+              final readyStateObj = await controller.evaluateJavascript(source: 'document.readyState');
+              final readyState = (readyStateObj?.toString() ?? '').replaceAll('"', '').trim().toLowerCase();
+              if (readyState == 'interactive' || readyState == 'complete') {
+                debugPrint('[WebViewScreen] Watchdog confirmed DOM readyState=$readyState for $currentUrlStr; dismissing overlay');
+                _handleDomReady(currentUrlStr);
+                return;
+              }
+            } else if (_loadingElapsedSeconds == 8 && !_hasReceivedLoadStart) {
+              final targetUrl = _activeTargetUrl;
+              debugPrint('[WebViewScreen] Watchdog noticed empty/about:blank at 8s; forcing loadUrl($targetUrl)');
+              unawaited(controller.loadUrl(urlRequest: URLRequest(url: WebUri(targetUrl))));
             }
-          } else if (_loadingElapsedSeconds == 8) {
-            final targetUrl = _activeTargetUrl;
-            debugPrint('[WebViewScreen] Watchdog noticed empty/about:blank at 8s; forcing loadUrl($targetUrl)');
-            unawaited(controller.loadUrl(urlRequest: URLRequest(url: WebUri(targetUrl))));
+          } catch (e) {
+            debugPrint('[WebViewScreen] Watchdog poll error: $e');
           }
-        } catch (e) {
-          debugPrint('[WebViewScreen] Watchdog poll error: $e');
         }
 
         // Only dismiss overlay automatically if a page has already loaded; otherwise wait up to 25s
         if (_hasLoadedSuccessfully && _loadingElapsedSeconds >= 6) {
           timer.cancel();
-          setState(() {
-            _isLoading = false;
-            _loadProgress = 1.0;
-          });
+          _isLoading = false;
+          _loadProgress = 1.0;
         } else if (!_hasLoadedSuccessfully && _loadingElapsedSeconds >= 25) {
           timer.cancel();
-          setState(() {
-            _isLoading = false;
-            _hasError = true;
-            _errorMessage =
-                'Waktu pemuatan halaman habis. Pastikan koneksi internet Anda stabil lalu klik "Coba Lagi".';
-          });
+          _isLoading = false;
+          _hasError = true;
+          _errorMessage =
+              'Waktu pemuatan halaman habis. Pastikan koneksi internet Anda stabil lalu klik "Coba Lagi".';
         }
       });
     }
@@ -407,22 +512,39 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   ) async {
     debugPrint('[WebViewScreen] Recording violation: $violationType ($violationLabel) via $source');
 
-    // 1. Report via InAppWebView JS bridge (uses active session cookies & updates live badge on Exam/Take)
+    // 1. Report via InAppWebView JS bridge first (uses active session cookies & updates live badge)
+    bool jsBridgeSucceeded = false;
+    final isAppPaused = _appLifecycleState == AppLifecycleState.paused ||
+        _appLifecycleState == AppLifecycleState.hidden ||
+        _appLifecycleState == AppLifecycleState.detached;
     final controller = _webViewController;
-    if (controller != null) {
+    if (controller != null && !isAppPaused) {
       final jsCall =
+          '(function() { '
           'if (typeof window.recordAraDesktopViolation === "function") { '
-          'window.recordAraDesktopViolation(${jsonEncode(violationType)}, ${jsonEncode(violationLabel)}, ${jsonEncode(description)}, ${jsonEncode(source)}); '
-          '}';
-      unawaited(
-        controller.evaluateJavascript(source: jsCall).catchError((Object e) {
-          debugPrint('[WebViewScreen] JS violation bridge error: $e');
-          return null;
-        }),
-      );
+          'return Boolean(window.recordAraDesktopViolation(${jsonEncode(violationType)}, ${jsonEncode(violationLabel)}, ${jsonEncode(description)}, ${jsonEncode(source)})); '
+          '} return false; '
+          '})()';
+      try {
+        final result = await controller
+            .evaluateJavascript(source: jsCall)
+            .timeout(const Duration(milliseconds: 2500));
+        jsBridgeSucceeded = result == true || result?.toString().toLowerCase() == 'true';
+      } catch (e) {
+        debugPrint('[WebViewScreen] JS violation bridge error: $e');
+      }
     }
 
-    // 2. Also send direct native Dart HTTP POST fallback (in case WebView JS is suspended while app is paused/minimized)
+    // 2. Direct native Dart HTTP POST ONLY as fallback when JS bridge failed or app is paused.
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+    // Prevents 2x duplicate /Violation/record writes and redundant TLS handshakes under peak exam load.
+    if (!WebViewScreen.shouldSendDirectViolationFallback(
+      jsBridgeSucceeded: jsBridgeSucceeded,
+      isAppPaused: isAppPaused,
+    )) {
+      return;
+    }
+
     if (_kioskService.isDevMode && !EnvConfig().recordViolationsInDev) {
       debugPrint('[WebViewScreen] [DEV MODE] Direct HTTP violation POST skipped in dev mode.');
       return;
@@ -437,7 +559,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
 
     try {
       final endpointUri = Uri.parse('$baseUrl/Violation/record');
-      final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+      final client = _violationHttpClient ??= (HttpClient()
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..idleTimeout = const Duration(seconds: 15));
       final req = await client.postUrl(endpointUri);
       req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
       final payload = jsonEncode({
@@ -454,7 +578,6 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       req.add(utf8.encode(payload));
       final resp = await req.close();
       await resp.drain<void>();
-      client.close(force: false);
     } catch (e) {
       debugPrint('[WebViewScreen] Direct HTTP violation POST failed: $e');
     }
@@ -463,12 +586,10 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   Future<void> _reloadOrLoadTargetUrl({bool forceLoadUrl = false}) async {
     if (!mounted) return;
     final hadError = _hasError;
-    setState(() {
-      _hasError = false;
-      _errorMessage = '';
-      _isLoading = true;
-      _loadProgress = 0.0;
-    });
+    _hasError = false;
+    _errorMessage = '';
+    _isLoading = true;
+    _loadProgress = 0.0;
     _startLoadingWatchdog(resetElapsed: true);
 
     final controller = _webViewController;
@@ -575,17 +696,18 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
+    _appLifecycleState = state;
     _kioskService.handleAppLifecycleChange(state);
   }
 
   @override
   void onWindowMaximize() {
-    if (mounted) setState(() {});
+    // Window resize is already observed natively by CustomPlatformView; avoid full-tree setState.
   }
 
   @override
   void onWindowUnmaximize() {
-    if (mounted) setState(() {});
+    // Window resize is already observed natively by CustomPlatformView; avoid full-tree setState.
   }
 
   bool _handleGlobalKeyEvent(KeyEvent event) {
@@ -1388,476 +1510,528 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     });
   }
 
+  void _ensureCachedWebViewConfig() {
+    final inspectable = _kioskService.isDevMode || kDebugMode;
+    if (_cachedInitialSettings != null &&
+        _cachedInitialUserScripts != null &&
+        _cachedConfigRebuildKey == _webViewRebuildKey &&
+        _cachedConfigInspectable == inspectable) {
+      return;
+    }
+    _cachedConfigRebuildKey = _webViewRebuildKey;
+    _cachedConfigInspectable = inspectable;
+    _cachedInitialUserScripts = UnmodifiableListView<UserScript>([
+      UserScript(
+        source: _buildCameraCompatibilityScript(),
+        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+      ),
+      UserScript(
+        source: AssessmentDetector.injectedScript,
+        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+      ),
+    ]);
+    _cachedInitialSettings = InAppWebViewSettings(
+      javaScriptEnabled: true,
+      allowsInlineMediaPlayback: true,
+      mediaPlaybackRequiresUserGesture: false,
+      useWideViewPort: true,
+      loadWithOverviewMode: true,
+      domStorageEnabled: true,
+      databaseEnabled: true,
+      supportZoom: false,
+      isInspectable: inspectable,
+      transparentBackground: false,
+      mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+      thirdPartyCookiesEnabled: true,
+      allowFileAccess: true,
+      allowContentAccess: true,
+      javaScriptCanOpenWindowsAutomatically: true,
+      supportMultipleWindows: true,
+      cacheEnabled: true,
+      userAgent: _platformUserAgent,
+      // Disable CDP Fetch.requestPaused URL interception on Windows to prevent initial navigation race conditions;
+      // Office document links on Windows are handled via JS click interception + onDownloadStartRequest.
+      useShouldOverrideUrlLoading: !_isWindows,
+      useOnDownloadStart: true,
+      // iOS & Android: prevent swipe-back/overscroll and link previews.
+      allowsBackForwardNavigationGestures: false,
+      allowsLinkPreview: false,
+      disallowOverScroll: true,
+      overScrollMode: OverScrollMode.NEVER,
+    );
+  }
+
+  Widget _buildMainWebView() {
+    if (widget.testWebViewBuilder != null) {
+      return RepaintBoundary(
+        child: widget.testWebViewBuilder!(context),
+      );
+    }
+    if (_isWindows && !_isWebViewEnvReady) {
+      return const SizedBox.shrink();
+    }
+    _ensureCachedWebViewConfig();
+    return RepaintBoundary(
+      child: InAppWebView(
+        key: ValueKey<String>('ara_main_webview_$_webViewRebuildKey'),
+        webViewEnvironment: _webViewEnvironment,
+        initialUrlRequest: URLRequest(
+          url: WebUri(_activeTargetUrl),
+        ),
+        initialUserScripts: _cachedInitialUserScripts,
+        initialSettings: _cachedInitialSettings,
+        onWebViewCreated: (controller) {
+          _webViewController = controller;
+          _detector.registerJsHandlers(controller);
+          // Camera compatibility & detection scripts are registered once via initialUserScripts
+          // (supported natively on all platforms incl. the Windows fork); no dynamic duplicates.
+
+          // On Windows, only re-issue the navigation if NO onLoadStart event ever reached Dart
+          // within 3.5s (avoids aborting normal TLS/TTFB handshakes under heavy exam server load).
+          if (_isWindows) {
+            final targetUrl = _activeTargetUrl;
+            _lastRequestedUrl = targetUrl;
+            _hasReceivedLoadStart = false;
+            final createdForKey = _webViewRebuildKey;
+            Future<void>.delayed(const Duration(milliseconds: 3500), () async {
+              if (!mounted || _hasReceivedLoadStart || createdForKey != _webViewRebuildKey) return;
+              debugPrint('[WebViewScreen] No onLoadStart within 3.5s; re-issuing loadUrl($targetUrl)');
+              try {
+                await controller.loadUrl(
+                  urlRequest: URLRequest(url: WebUri(targetUrl)),
+                );
+              } catch (e) {
+                debugPrint('[WebViewScreen] Fallback loadUrl failed: $e');
+              }
+            });
+          }
+        },
+        onPermissionRequest: (controller, request) async {
+          debugPrint('[InAppWebView] WebRTC Permission requested: ${request.resources}');
+          // Grant camera and microphone access to the web portal automatically
+          return PermissionResponse(
+            resources: request.resources,
+            action: PermissionResponseAction.GRANT,
+          );
+        },
+        onJsAlert: _handleJsAlert,
+        onJsConfirm: _handleJsConfirm,
+        onJsPrompt: _handleJsPrompt,
+        onCreateWindow: _handleCreateWindow,
+        shouldOverrideUrlLoading: _isWindows ? null : _handleNavigation,
+        onDownloadStartRequest: _handleDownload,
+        onLoadStart: (controller, url) {
+          _hasReceivedLoadStart = true;
+          final urlStr = url?.toString().trim() ?? '';
+          if (urlStr.isNotEmpty &&
+              urlStr != 'about:blank' &&
+              (urlStr.startsWith('http://') || urlStr.startsWith('https://'))) {
+            _lastRequestedUrl = urlStr;
+          }
+          if (!_hasLoadedSuccessfully) {
+            _isLoading = true;
+          }
+          _hasError = false;
+          _startLoadingWatchdog(resetElapsed: false);
+          if (url != null) {
+            _detector.evaluateUrl(url.toString());
+          }
+        },
+        onLoadStop: (controller, url) async {
+          final loadedUrl = url?.toString().trim() ?? '';
+          final isValidLoadedUrl = loadedUrl.isNotEmpty &&
+              loadedUrl != 'about:blank' &&
+              (loadedUrl.startsWith('http://') || loadedUrl.startsWith('https://'));
+          if (isValidLoadedUrl) {
+            _lastRequestedUrl = loadedUrl;
+          }
+          _stopLoadingWatchdog();
+          _isLoading = false;
+          _loadProgress = 1.0;
+          if (isValidLoadedUrl && !_hasError) {
+            _hasLoadedSuccessfully = true;
+            _autoRetryCount = 0;
+          }
+          if (url != null) {
+            _detector.evaluateUrl(url.toString());
+          }
+        },
+        onUpdateVisitedHistory: (controller, url, isReload) {
+          if (url != null) {
+            _detector.evaluateUrl(url.toString());
+          }
+        },
+        onProgressChanged: (controller, progress) {
+          _loadProgress = progress / 100.0;
+          if (progress >= 60) {
+            _isLoading = false;
+            _hasLoadedSuccessfully = true;
+            _stopLoadingWatchdog();
+          }
+        },
+        onReceivedServerTrustAuthRequest: (controller, challenge) async {
+          final host = challenge.protectionSpace.host;
+          debugPrint('[InAppWebView] Auto-accepting SSL certificate for: $host');
+          return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.PROCEED);
+        },
+        shouldAllowDeprecatedTLS: (controller, challenge) async {
+          return ShouldAllowDeprecatedTLSAction.ALLOW;
+        },
+        onReceivedHttpError: (controller, request, errorResponse) {
+          debugPrint('[InAppWebView] HTTP Error ${errorResponse.statusCode}: ${errorResponse.reasonPhrase} on ${request.url}');
+        },
+        onConsoleMessage: (controller, consoleMessage) {
+          if (WebViewScreen.shouldLogWebViewConsole(
+            consoleMessage.messageLevel,
+            isDebugOrDev: kDebugMode || _kioskService.isDevMode,
+          )) {
+            debugPrint('[InAppWebView Console] ${consoleMessage.messageLevel}: ${consoleMessage.message}');
+          }
+        },
+        onWebContentProcessDidTerminate: (controller) {
+          debugPrint('[InAppWebView] WebView content/browser process terminated; recovering page...');
+          if (_isWindows) {
+            // Windows: a dead WebView2 process leaves a permanently dark texture. Recreate the
+            // native WebView instead of calling loadUrl on a controller that no longer renders.
+            if (!mounted) return;
+            final now = DateTime.now();
+            if (_lastProcessFailRebuild != null && now.difference(_lastProcessFailRebuild!) < const Duration(seconds: 60)) {
+              _processFailRebuilds++;
+            } else {
+              _processFailRebuilds = 1;
+            }
+            _lastProcessFailRebuild = now;
+            if (_processFailRebuilds > 3) {
+              _stopLoadingWatchdog();
+              _isLoading = false;
+              _hasError = true;
+              _errorMessage = 'Komponen tampilan berhenti berulang kali. Tutup aplikasi lalu buka kembali.';
+              return;
+            }
+            _webViewController = null;
+            _hasLoadedSuccessfully = false;
+            _isLoading = true;
+            _loadProgress = 0.0;
+            setState(() {
+              _webViewRebuildKey++;
+            });
+            _startLoadingWatchdog(resetElapsed: true);
+            return;
+          }
+          unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+        },
+        onReceivedError: (controller, request, error) {
+          debugPrint(
+            '[InAppWebView Error] Code: ${error.type}, Desc: ${error.description}, '
+            'URL: ${request.url}, isForMainFrame: ${request.isForMainFrame}',
+          );
+
+          // 1. Ignore subresource errors (images, fonts, analytics, iframes)
+          if (request.isForMainFrame == false) {
+            return;
+          }
+
+          // 2. Ignore cancelled navigations (e.g., rapid redirects or user-initiated reload)
+          if (error.type == WebResourceErrorType.CANCELLED ||
+              error.description.toLowerCase().contains('cancelled') ||
+              error.description.toLowerCase().contains('canceled')) {
+            return;
+          }
+
+          // 3. On macOS, InAppWebView.swift constructs WebResourceRequest with isForMainFrame == null.
+          // If the main page has already loaded and a third-party subresource fails, do not replace the screen.
+          final failingUrlStr = request.url.toString().trim();
+          final failingHost = request.url.host.toLowerCase();
+          final targetHost = (Uri.tryParse(EnvConfig().currentUrl)?.host ?? '').toLowerCase();
+          if (_hasLoadedSuccessfully &&
+              request.isForMainFrame == null &&
+              failingHost.isNotEmpty &&
+              targetHost.isNotEmpty &&
+              failingHost != targetHost &&
+              !failingHost.endsWith('.$targetHost')) {
+            debugPrint('[InAppWebView] Ignoring third-party resource error on $failingHost');
+            return;
+          }
+
+          if (failingUrlStr.isNotEmpty &&
+              failingUrlStr != 'about:blank' &&
+              (failingUrlStr.startsWith('http://') || failingUrlStr.startsWith('https://'))) {
+            _lastRequestedUrl = failingUrlStr;
+          }
+
+          // 4. Auto-retry transient navigation failures with exponential backoff + jitter
+          // to avoid synchronized retry storms when exam servers experience peak traffic.
+          if (_autoRetryCount < 2) {
+            _autoRetryCount++;
+            final retryDelay = WebViewScreen.computeAutoRetryDelay(
+              _autoRetryCount,
+              jitterFraction: _retryRandom.nextDouble(),
+            );
+            debugPrint(
+              '[InAppWebView] Auto-retrying navigation (attempt $_autoRetryCount/2 in ${retryDelay.inMilliseconds}ms) for $_lastRequestedUrl...',
+            );
+            _hasError = false;
+            _isLoading = true;
+            _loadProgress = 0.0;
+            Future<void>.delayed(retryDelay, () {
+              if (mounted) {
+                unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+              }
+            });
+            return;
+          }
+
+          _stopLoadingWatchdog();
+          _hasError = true;
+          _errorMessage = error.description;
+          _isLoading = false;
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<AssessmentMode>(
-      valueListenable: _kioskService.modeNotifier,
-      builder: (context, currentMode, _) {
-        return PopScope(
-          canPop: false,
-          onPopInvokedWithResult: (didPop, result) {
-            if (!didPop) {
-              _kioskService.handleMobileBlockedNavigation('back');
-            }
-          },
-          child: Scaffold(
-            backgroundColor: const Color(0xFF2B2B2B),
-            body: SafeArea(
-              top: _isMobile,
-              bottom: false,
-              left: false,
-              right: false,
-              child: Column(
-                children: [
-                  if (_isMobile)
-                    _buildMobileTopBar(currentMode)
-                  else
-                    _buildDesktopMenuBar(currentMode),
-                  Expanded(
-                    child: KeyboardListener(
-                      focusNode: _keyboardFocusNode,
-                      autofocus: false,
-                      onKeyEvent: (event) {
-                        // Shortcut Ctrl + Shift + F12 or Alt + F12 to trigger supervisor panel
-                        if (event is KeyDownEvent &&
-                            event.logicalKey == LogicalKeyboardKey.f12 &&
-                            (HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isAltPressed)) {
-                          _showSupervisorDialog();
-                        }
-                      },
-                      child: Stack(
-          children: [
-            // Main Webview
-            if (!_isWindows || _isWebViewEnvReady)
-              InAppWebView(
-                key: ValueKey<String>('ara_main_webview_$_webViewRebuildKey'),
-                webViewEnvironment: _webViewEnvironment,
-                initialUrlRequest: URLRequest(
-                  url: WebUri(_activeTargetUrl),
-                ),
-              initialUserScripts: UnmodifiableListView<UserScript>([
-                UserScript(
-                  source: _buildCameraCompatibilityScript(),
-                  injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                ),
-                UserScript(
-                  source: AssessmentDetector.injectedScript,
-                  injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                ),
-              ]),
-              initialSettings: InAppWebViewSettings(
-                javaScriptEnabled: true,
-                allowsInlineMediaPlayback: true,
-                mediaPlaybackRequiresUserGesture: false,
-                useWideViewPort: true,
-                loadWithOverviewMode: true,
-                domStorageEnabled: true,
-                databaseEnabled: true,
-                supportZoom: false,
-                isInspectable: _kioskService.isDevMode || kDebugMode,
-                transparentBackground: false,
-                mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
-                thirdPartyCookiesEnabled: true,
-                allowFileAccess: true,
-                allowContentAccess: true,
-                javaScriptCanOpenWindowsAutomatically: true,
-                supportMultipleWindows: true,
-                cacheEnabled: true,
-                userAgent: _platformUserAgent,
-                // Disable CDP Fetch.requestPaused URL interception on Windows to prevent initial navigation race conditions;
-                // Office document links on Windows are handled via JS click interception + onDownloadStartRequest.
-                useShouldOverrideUrlLoading: !_isWindows,
-                useOnDownloadStart: true,
-                // iOS & Android: prevent swipe-back/overscroll and link previews.
-                allowsBackForwardNavigationGestures: false,
-                allowsLinkPreview: false,
-                disallowOverScroll: true,
-                overScrollMode: OverScrollMode.NEVER,
-              ),
-                onWebViewCreated: (controller) {
-                  _webViewController = controller;
-                  _detector.registerJsHandlers(controller);
-                  // Camera compatibility & detection scripts are registered once via initialUserScripts
-                  // (supported natively on all platforms incl. the Windows fork); no dynamic duplicates.
-
-                  // On Windows, only re-issue the navigation if NO onLoadStart event ever reached Dart
-                  // (initialUrlRequest fired before the MethodChannel was ready). Never decide based on
-                  // getUrl(): it reports about:blank until the first navigation commits (TLS ~0.6s),
-                  // and re-calling loadUrl then aborts the in-flight navigation.
-                  if (_isWindows) {
-                    final targetUrl = _activeTargetUrl;
-                    _lastRequestedUrl = targetUrl;
-                    _hasReceivedLoadStart = false;
-                    final createdForKey = _webViewRebuildKey;
-                    Future<void>.delayed(const Duration(milliseconds: 1500), () async {
-                      if (!mounted || _hasReceivedLoadStart || createdForKey != _webViewRebuildKey) return;
-                      debugPrint('[WebViewScreen] No onLoadStart within 1.5s; re-issuing loadUrl($targetUrl)');
-                      try {
-                        await controller.loadUrl(
-                          urlRequest: URLRequest(url: WebUri(targetUrl)),
-                        );
-                      } catch (e) {
-                        debugPrint('[WebViewScreen] Fallback loadUrl failed: $e');
-                      }
-                    });
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) {
+          _kioskService.handleMobileBlockedNavigation('back');
+        }
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFF2B2B2B),
+        body: SafeArea(
+          top: _isMobile,
+          bottom: false,
+          left: false,
+          right: false,
+          child: Column(
+            children: [
+              // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+              // Scope AssessmentMode rebuilds strictly to the top bar so switching Normal <-> Exam
+              // never rebuilds the InAppWebView widget tree. Visual appearance stays 100% identical.
+              ValueListenableBuilder<AssessmentMode>(
+                valueListenable: _kioskService.modeNotifier,
+                builder: (context, currentMode, _) {
+                  if (_isMobile) {
+                    return _buildMobileTopBar(currentMode);
                   }
+                  return _buildDesktopMenuBar(currentMode);
                 },
-              onPermissionRequest: (controller, request) async {
-                debugPrint('[InAppWebView] WebRTC Permission requested: ${request.resources}');
-                // Grant camera and microphone access to the web portal automatically
-                return PermissionResponse(
-                  resources: request.resources,
-                  action: PermissionResponseAction.GRANT,
-                );
-              },
-              onJsAlert: _handleJsAlert,
-              onJsConfirm: _handleJsConfirm,
-              onJsPrompt: _handleJsPrompt,
-              onCreateWindow: _handleCreateWindow,
-              shouldOverrideUrlLoading: _isWindows ? null : _handleNavigation,
-              onDownloadStartRequest: _handleDownload,
-              onLoadStart: (controller, url) {
-                _hasReceivedLoadStart = true;
-                final urlStr = url?.toString().trim() ?? '';
-                if (urlStr.isNotEmpty &&
-                    urlStr != 'about:blank' &&
-                    (urlStr.startsWith('http://') || urlStr.startsWith('https://'))) {
-                  _lastRequestedUrl = urlStr;
-                }
-                setState(() {
-                  if (!_hasLoadedSuccessfully) {
-                    _isLoading = true;
-                  }
-                  _hasError = false;
-                });
-                _startLoadingWatchdog(resetElapsed: false);
-                if (url != null) {
-                  _detector.evaluateUrl(url.toString());
-                }
-              },
-              onLoadStop: (controller, url) async {
-                final loadedUrl = url?.toString().trim() ?? '';
-                final isValidLoadedUrl = loadedUrl.isNotEmpty &&
-                    loadedUrl != 'about:blank' &&
-                    (loadedUrl.startsWith('http://') || loadedUrl.startsWith('https://'));
-                if (isValidLoadedUrl) {
-                  _lastRequestedUrl = loadedUrl;
-                }
-                _stopLoadingWatchdog();
-                setState(() {
-                  _isLoading = false;
-                  _loadProgress = 1.0;
-                  if (isValidLoadedUrl && !_hasError) {
-                    _hasLoadedSuccessfully = true;
-                    _autoRetryCount = 0;
-                  }
-                });
-                if (url != null) {
-                  _detector.evaluateUrl(url.toString());
-                }
-              },
-              onUpdateVisitedHistory: (controller, url, isReload) {
-                if (url != null) {
-                  _detector.evaluateUrl(url.toString());
-                }
-              },
-              onProgressChanged: (controller, progress) {
-                setState(() {
-                  _loadProgress = progress / 100.0;
-                  if (progress >= 60) {
-                    _isLoading = false;
-                    _hasLoadedSuccessfully = true;
-                    _stopLoadingWatchdog();
-                  }
-                });
-              },
-              onReceivedServerTrustAuthRequest: (controller, challenge) async {
-                final host = challenge.protectionSpace.host;
-                debugPrint('[InAppWebView] Auto-accepting SSL certificate for: $host');
-                return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.PROCEED);
-              },
-              shouldAllowDeprecatedTLS: (controller, challenge) async {
-                return ShouldAllowDeprecatedTLSAction.ALLOW;
-              },
-              onReceivedHttpError: (controller, request, errorResponse) {
-                debugPrint('[InAppWebView] HTTP Error ${errorResponse.statusCode}: ${errorResponse.reasonPhrase} on ${request.url}');
-              },
-              onConsoleMessage: (controller, consoleMessage) {
-                debugPrint('[InAppWebView Console] ${consoleMessage.messageLevel}: ${consoleMessage.message}');
-              },
-              onWebContentProcessDidTerminate: (controller) {
-                debugPrint('[InAppWebView] WebView content/browser process terminated; recovering page...');
-                if (_isWindows) {
-                  // Windows: a dead WebView2 process leaves a permanently dark texture. Recreate the
-                  // native WebView instead of calling loadUrl on a controller that no longer renders.
-                  if (!mounted) return;
-                  final now = DateTime.now();
-                  if (_lastProcessFailRebuild != null && now.difference(_lastProcessFailRebuild!) < const Duration(seconds: 60)) {
-                    _processFailRebuilds++;
-                  } else {
-                    _processFailRebuilds = 1;
-                  }
-                  _lastProcessFailRebuild = now;
-                  if (_processFailRebuilds > 3) {
-                    setState(() {
-                      _isLoading = false;
-                      _hasError = true;
-                      _errorMessage = 'Komponen tampilan berhenti berulang kali. Tutup aplikasi lalu buka kembali.';
-                    });
-                    return;
-                  }
-                  setState(() {
-                    _webViewController = null;
-                    _hasLoadedSuccessfully = false;
-                    _isLoading = true;
-                    _loadProgress = 0.0;
-                    _webViewRebuildKey++;
-                  });
-                  _startLoadingWatchdog(resetElapsed: true);
-                  return;
-                }
-                unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
-              },
-              onReceivedError: (controller, request, error) {
-                debugPrint(
-                  '[InAppWebView Error] Code: ${error.type}, Desc: ${error.description}, '
-                  'URL: ${request.url}, isForMainFrame: ${request.isForMainFrame}',
-                );
-
-                // 1. Ignore subresource errors (images, fonts, analytics, iframes)
-                if (request.isForMainFrame == false) {
-                  return;
-                }
-
-                // 2. Ignore cancelled navigations (e.g., rapid redirects or user-initiated reload)
-                if (error.type == WebResourceErrorType.CANCELLED ||
-                    error.description.toLowerCase().contains('cancelled') ||
-                    error.description.toLowerCase().contains('canceled')) {
-                  return;
-                }
-
-                // 3. On macOS, InAppWebView.swift constructs WebResourceRequest with isForMainFrame == null.
-                // If the main page has already loaded and a third-party subresource fails, do not replace the screen.
-                final failingUrlStr = request.url.toString().trim();
-                final failingHost = request.url.host.toLowerCase();
-                final targetHost = (Uri.tryParse(EnvConfig().currentUrl)?.host ?? '').toLowerCase();
-                if (_hasLoadedSuccessfully &&
-                    request.isForMainFrame == null &&
-                    failingHost.isNotEmpty &&
-                    targetHost.isNotEmpty &&
-                    failingHost != targetHost &&
-                    !failingHost.endsWith('.$targetHost')) {
-                  debugPrint('[InAppWebView] Ignoring third-party resource error on $failingHost');
-                  return;
-                }
-
-                if (failingUrlStr.isNotEmpty &&
-                    failingUrlStr != 'about:blank' &&
-                    (failingUrlStr.startsWith('http://') || failingUrlStr.startsWith('https://'))) {
-                  _lastRequestedUrl = failingUrlStr;
-                }
-
-                // 4. Auto-retry transient navigation failures/timeouts up to 2 times before showing error screen
-                if (_autoRetryCount < 2) {
-                  _autoRetryCount++;
-                  debugPrint('[InAppWebView] Auto-retrying navigation (attempt $_autoRetryCount/2) for $_lastRequestedUrl...');
-                  setState(() {
-                    _hasError = false;
-                    _isLoading = true;
-                    _loadProgress = 0.0;
-                  });
-                  Future<void>.delayed(const Duration(milliseconds: 800), () {
-                    if (mounted) {
-                      unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
-                    }
-                  });
-                  return;
-                }
-
-                setState(() {
-                  _hasError = true;
-                  _errorMessage = error.description;
-                  _isLoading = false;
-                });
-              },
-            ),
-
-            // Top Linear Progress Bar during in-page navigation
-            if (_isLoading && _loadProgress < 1.0)
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: LinearProgressIndicator(
-                  value: _loadProgress,
-                  minHeight: 3,
-                  backgroundColor: Colors.transparent,
-                  valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
-                ),
               ),
+              Expanded(
+                child: KeyboardListener(
+                  focusNode: _keyboardFocusNode,
+                  autofocus: false,
+                  onKeyEvent: (event) {
+                    // Shortcut Ctrl + Shift + F12 or Alt + F12 to trigger supervisor panel
+                    if (event is KeyDownEvent &&
+                        event.logicalKey == LogicalKeyboardKey.f12 &&
+                        (HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isAltPressed)) {
+                      _showSupervisorDialog();
+                    }
+                  },
+                  child: Stack(
+                    children: [
+                      // Main WebView (isolated in RepaintBoundary + cached settings/scripts)
+                      _buildMainWebView(),
 
-            // Branded Loading Overlay (prevents blank white canvas while loading)
-            if (_isLoading && _loadProgress < 0.60)
-              Container(
-                color: const Color(0xFF2B2B2B),
-                alignment: Alignment.center,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(16),
-                      child: Image.asset(
-                        'assets/icon/app_icon.png',
-                        width: 72,
-                        height: 72,
-                        fit: BoxFit.contain,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    const Text(
-                      'ARA Assessment',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    const Text(
-                      'Memuat portal asesmen...',
-                      style: TextStyle(
-                        color: Colors.white70,
-                        fontSize: 13,
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    SizedBox(
-                      width: 140,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(4),
-                        child: LinearProgressIndicator(
-                          value: _loadProgress > 0 ? _loadProgress : null,
-                          minHeight: 4,
-                          backgroundColor: Colors.white12,
-                          valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
+                      // Top Linear Progress Bar during in-page navigation
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: AnimatedBuilder(
+                          animation: _loadingOverlayListenable,
+                          builder: (context, _) {
+                            if (!_isLoading || _loadProgress >= 1.0) {
+                              return const SizedBox.shrink();
+                            }
+                            return LinearProgressIndicator(
+                              value: _loadProgress,
+                              minHeight: 3,
+                              backgroundColor: Colors.transparent,
+                              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
+                            );
+                          },
                         ),
                       ),
-                    ),
-                    if (_loadingElapsedSeconds >= 5) ...[
-                      const SizedBox(height: 20),
-                      OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
-                          side: const BorderSide(color: Colors.white38),
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        ),
-                        onPressed: () {
-                          _autoRetryCount = 0;
-                          unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+
+                      // Branded Loading Overlay (prevents blank white canvas while loading)
+                      AnimatedBuilder(
+                        animation: _loadingOverlayListenable,
+                        builder: (context, _) {
+                          if (!_isLoading || _loadProgress >= 0.60) {
+                            return const SizedBox.shrink();
+                          }
+                          return Container(
+                            color: const Color(0xFF2B2B2B),
+                            alignment: Alignment.center,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: Image.asset(
+                                    'assets/icon/app_icon.png',
+                                    width: 72,
+                                    height: 72,
+                                    cacheWidth: 144,
+                                    cacheHeight: 144,
+                                    fit: BoxFit.contain,
+                                  ),
+                                ),
+                                const SizedBox(height: 20),
+                                const Text(
+                                  'ARA Assessment',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                    letterSpacing: 0.5,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                const Text(
+                                  'Memuat portal asesmen...',
+                                  style: TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const SizedBox(height: 24),
+                                SizedBox(
+                                  width: 140,
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: LinearProgressIndicator(
+                                      value: _loadProgress > 0 ? _loadProgress : null,
+                                      minHeight: 4,
+                                      backgroundColor: Colors.white12,
+                                      valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
+                                    ),
+                                  ),
+                                ),
+                                if (_loadingElapsedSeconds >= 5) ...[
+                                  const SizedBox(height: 20),
+                                  OutlinedButton.icon(
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      side: const BorderSide(color: Colors.white38),
+                                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                                    ),
+                                    onPressed: () {
+                                      _autoRetryCount = 0;
+                                      unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+                                    },
+                                    icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF00AEF0)),
+                                    label: const Text(
+                                      'Muat Ulang Sekarang',
+                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          );
                         },
-                        icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF00AEF0)),
-                        label: const Text(
-                          'Muat Ulang Sekarang',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                      ),
+
+                      // Offline / Error Overlay
+                      AnimatedBuilder(
+                        animation: _errorOverlayListenable,
+                        builder: (context, _) {
+                          if (!_hasError) return const SizedBox.shrink();
+                          return Container(
+                            color: const Color(0xFF1E1E2E),
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.wifi_off_rounded, size: 64, color: Colors.redAccent),
+                                const SizedBox(height: 16),
+                                const Text(
+                                  'Gagal Membuka Halaman ARA Assessment',
+                                  style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  _errorMessage.isNotEmpty
+                                      ? _errorMessage
+                                      : 'Periksa koneksi internet Anda lalu coba lagi.',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(color: Colors.white70, fontSize: 14),
+                                ),
+                                const SizedBox(height: 24),
+                                ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFF605CA8),
+                                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                                  ),
+                                  onPressed: () {
+                                    _autoRetryCount = 0;
+                                    unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+                                  },
+                                  icon: const Icon(Icons.refresh, color: Colors.white),
+                                  label: const Text('Coba Lagi', style: TextStyle(color: Colors.white)),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+
+                      // Security Violation Alert Toast / Banner
+                      Positioned(
+                        top: 16,
+                        left: 32,
+                        right: 32,
+                        child: ValueListenableBuilder<String?>(
+                          valueListenable: _kioskService.securityAlertNotifier,
+                          builder: (context, alertMessage, _) {
+                            if (alertMessage == null) return const SizedBox.shrink();
+                            return Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+                              decoration: BoxDecoration(
+                                color: Colors.red.shade900.withValues(alpha: 0.95),
+                                borderRadius: BorderRadius.circular(10),
+                                boxShadow: const [
+                                  BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 4)),
+                                ],
+                                border: Border.all(color: Colors.redAccent, width: 1.5),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.warning_amber_rounded, color: Colors.yellowAccent, size: 28),
+                                  const SizedBox(width: 14),
+                                  Expanded(
+                                    child: Text(
+                                      alertMessage,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
                         ),
                       ),
                     ],
-                  ],
+                  ),
                 ),
               ),
-
-            // Offline / Error Overlay
-            if (_hasError)
-              Container(
-                color: const Color(0xFF1E1E2E),
-                alignment: Alignment.center,
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.wifi_off_rounded, size: 64, color: Colors.redAccent),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Gagal Membuka Halaman ARA Assessment',
-                      style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _errorMessage.isNotEmpty
-                          ? _errorMessage
-                          : 'Periksa koneksi internet Anda lalu coba lagi.',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white70, fontSize: 14),
-                    ),
-                    const SizedBox(height: 24),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF605CA8),
-                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                      ),
-                      onPressed: () {
-                        _autoRetryCount = 0;
-                        unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
-                      },
-                      icon: const Icon(Icons.refresh, color: Colors.white),
-                      label: const Text('Coba Lagi', style: TextStyle(color: Colors.white)),
-                    ),
-                  ],
-                ),
-              ),
-
-            // Security Violation Alert Toast / Banner
-            Positioned(
-              top: 16,
-              left: 32,
-              right: 32,
-              child: ValueListenableBuilder<String?>(
-                valueListenable: _kioskService.securityAlertNotifier,
-                builder: (context, alertMessage, _) {
-                  if (alertMessage == null) return const SizedBox.shrink();
-                  return Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                    decoration: BoxDecoration(
-                      color: Colors.red.shade900.withValues(alpha: 0.95),
-                      borderRadius: BorderRadius.circular(10),
-                      boxShadow: const [
-                        BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 4)),
-                      ],
-                      border: Border.all(color: Colors.redAccent, width: 1.5),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.warning_amber_rounded, color: Colors.yellowAccent, size: 28),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Text(
-                            alertMessage,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-  ],
-),
-),
-),
-);
-},
-);
-}
+    );
+  }
 
   Future<void> _handleLaunchOffice(String val) async {
     if (_kioskService.currentMode != AssessmentMode.normal) {
@@ -1997,6 +2171,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                     'assets/icon/app_icon.png',
                     width: 22,
                     height: 22,
+                    cacheWidth: 66,
+                    cacheHeight: 66,
                     fit: BoxFit.contain,
                   ),
                 ),

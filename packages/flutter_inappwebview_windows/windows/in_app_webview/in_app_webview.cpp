@@ -266,9 +266,15 @@ namespace flutter_inappwebview_plugin
       webView2Settings->put_IsZoomControlEnabled(settings->supportZoom);
       webView2Settings->put_AreDevToolsEnabled(settings->isInspectable);
       webView2Settings->put_AreDefaultContextMenusEnabled(!settings->disableContextMenu);
+      webView2Settings->put_IsStatusBarEnabled(FALSE);
     // Default WebView2 alert/confirm/prompt dialogs are NOT clickable when the WebView is hosted
     // through a CompositionController (Flutter texture). Route them to Dart via ScriptDialogOpening.
     failedLog(webView2Settings->put_AreDefaultScriptDialogsEnabled(FALSE));
+
+      wil::com_ptr<ICoreWebView2Settings6> webView2Settings6;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings6))) && webView2Settings6) {
+        webView2Settings6->put_IsSwipeNavigationEnabled(FALSE);
+      }
 
       wil::com_ptr<ICoreWebView2Settings2> webView2Settings2;
       if (succeededOrLog(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings2)))) {
@@ -303,23 +309,19 @@ namespace flutter_inappwebview_plugin
       }
     ).Get()));
 
-    // required to use Network domain
-    failedLog(webView->CallDevToolsProtocolMethod(L"Network.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-      {
-        failedLog(errorCode);
-        return S_OK;
-      }
-    ).Get()));
-
-    // required to use Fetch domain and implement the shouldOverrideUrlLoading event correctly
-    failedLog(webView->CallDevToolsProtocolMethod(L"Fetch.enable", L"{\"patterns\": [{\"resourceType\": \"Document\", \"requestStage\": \"Request\"}]}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
-      {
-        failedLog(errorCode);
-        return S_OK;
-      }
-    ).Get()));
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+    // Do NOT unconditionally call Network.enable (buffers every HTTP request/response header
+    // across CDP IPC for the entire session) or Fetch.enable when useShouldOverrideUrlLoading is
+    // false (pauses every Document navigation for a redundant JSON parse + Fetch.continueRequest).
+    if (settings && settings->useShouldOverrideUrlLoading) {
+      failedLog(webView->CallDevToolsProtocolMethod(L"Fetch.enable", L"{\"patterns\": [{\"resourceType\": \"Document\", \"requestStage\": \"Request\"}]}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+        {
+          failedLog(errorCode);
+          return S_OK;
+        }
+      ).Get()));
+    }
 
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.getFrameTree", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
       [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)

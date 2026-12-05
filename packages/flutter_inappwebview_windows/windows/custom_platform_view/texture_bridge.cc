@@ -17,6 +17,10 @@ namespace flutter_inappwebview_plugin
     ABI::Windows::UI::Composition::IVisual* visual)
     : graphics_context_(graphics_context)
   {
+    // Cap Windows Graphics Capture frame notifications to 60 FPS by default so 120-240Hz
+    // laptop displays and WebRTC webcam previews never saturate GPU->CPU staging readbacks.
+    frame_duration_ = FrameDuration(1000.0 / 60.0);
+
     capture_item_ =
       graphics_context_->CreateGraphicsCaptureItemFromVisual(visual);
     assert(capture_item_);
@@ -104,6 +108,8 @@ namespace flutter_inappwebview_plugin
   {
     if (is_running_) {
       is_running_ = false;
+      frame_dirty_ = false;
+      last_frame_ = nullptr;
       frame_pool_->remove_FrameArrived(on_frame_arrived_token_);
       auto closable =
         capture_session_.try_as<ABI::Windows::Foundation::IClosable>();
@@ -133,7 +139,8 @@ namespace flutter_inappwebview_plugin
       if (SUCCEEDED(frame->get_Surface(frame_surface.put()))) {
         last_frame_ =
           TryGetDXGIInterfaceFromObject<ID3D11Texture2D>(frame_surface);
-        has_frame = !ShouldDropFrame();
+        frame_dirty_ = last_frame_ != nullptr;
+        has_frame = frame_dirty_ && !ShouldDropFrame();
       }
     }
 

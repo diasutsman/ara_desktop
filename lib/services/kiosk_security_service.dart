@@ -50,6 +50,7 @@ class KioskSecurityService with WindowListener {
     _currentMode = mode;
     modeNotifier.value = mode;
     _hasRecordedCurrentPauseViolation = false;
+    resetWatchdogCache();
     if (mode == AssessmentMode.normal && isOfficeSessionActive) {
       markOfficeSessionEnded();
     }
@@ -263,6 +264,54 @@ class KioskSecurityService with WindowListener {
 
   Timer? _watchdogTimer;
   int _ownProcessId = 0;
+
+  // Watchdog fast-path cache: avoids repeating OpenProcess + QueryFullProcessImageName +
+  // GetClassName + GetWindowText + 4 native FFI heap allocations 5x/sec while the user
+  // stays inside the exact same verified allowed window (e.g., Word/PowerPoint during essay).
+  // Re-verifies every 10 ticks (2 seconds) as defense-in-depth.
+  static const int _watchdogReverifyEveryTicks = 10;
+  int _lastAllowedHwnd = 0;
+  int _lastAllowedPid = 0;
+  AssessmentMode? _lastAllowedMode;
+  int _cachedAllowedTicks = 0;
+  Pointer<DWORD>? _pidBuffer;
+
+  @visibleForTesting
+  void resetWatchdogCache() {
+    _lastAllowedHwnd = 0;
+    _lastAllowedPid = 0;
+    _lastAllowedMode = null;
+    _cachedAllowedTicks = 0;
+  }
+
+  @visibleForTesting
+  bool canSkipCachedAllowedWindow({
+    required int hwndAddress,
+    required int pid,
+    required AssessmentMode mode,
+  }) {
+    if (hwndAddress == 0 || pid == 0) return false;
+    if (hwndAddress == _lastAllowedHwnd &&
+        pid == _lastAllowedPid &&
+        mode == _lastAllowedMode &&
+        _cachedAllowedTicks < _watchdogReverifyEveryTicks - 1) {
+      _cachedAllowedTicks++;
+      return true;
+    }
+    return false;
+  }
+
+  @visibleForTesting
+  void recordAllowedWindowCache({
+    required int hwndAddress,
+    required int pid,
+    required AssessmentMode mode,
+  }) {
+    _lastAllowedHwnd = hwndAddress;
+    _lastAllowedPid = pid;
+    _lastAllowedMode = mode;
+    _cachedAllowedTicks = 0;
+  }
 
   bool isDevMode = kDebugMode;
   bool devBypassLockdown = false;
@@ -487,7 +536,14 @@ class KioskSecurityService with WindowListener {
 
   void dispose() {
     _watchdogTimer?.cancel();
+    _watchdogTimer = null;
     _alertClearTimer?.cancel();
+    _alertClearTimer = null;
+    resetWatchdogCache();
+    if (_pidBuffer != null) {
+      calloc.free(_pidBuffer!);
+      _pidBuffer = null;
+    }
     if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       windowManager.removeListener(this);
     }
@@ -742,6 +798,7 @@ class KioskSecurityService with WindowListener {
   void _stopWatchdog() {
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
+    resetWatchdogCache();
   }
 
   void _checkForegroundWindow() {
@@ -752,14 +809,25 @@ class KioskSecurityService with WindowListener {
       final hwnd = GetForegroundWindow();
       if (hwnd.address == 0) return;
 
-      final pProcessId = calloc<DWORD>();
+      final pProcessId = _pidBuffer ??= calloc<DWORD>();
+      pProcessId.value = 0;
       GetWindowThreadProcessId(hwnd, pProcessId);
       final activePid = pProcessId.value;
-      calloc.free(pProcessId);
 
       // If active process is our own application, everything is valid
       final isOwnProcess = (activePid == _ownProcessId || activePid == 0);
       if (isOwnProcess) {
+        return;
+      }
+
+      // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+      // Fast-path skip when the exact same verified allowed HWND + PID remains foreground
+      // (e.g., WINWORD.EXE / POWERPNT.EXE), re-verifying every 2s as defense-in-depth.
+      if (canSkipCachedAllowedWindow(
+        hwndAddress: hwnd.address,
+        pid: activePid,
+        mode: _currentMode,
+      )) {
         return;
       }
 
@@ -777,10 +845,17 @@ class KioskSecurityService with WindowListener {
       );
 
       if (evaluation.isBlocked) {
+        resetWatchdogCache();
         final displayName = processExe.isNotEmpty
             ? processExe
             : (windowTitle.isNotEmpty ? windowTitle : (className.isNotEmpty ? className : 'Aplikasi Sistem Terproteksi'));
         _blockUnauthorizedWindow(hwnd, displayName, evaluation.reason);
+      } else {
+        recordAllowedWindowCache(
+          hwndAddress: hwnd.address,
+          pid: activePid,
+          mode: _currentMode,
+        );
       }
     } catch (e) {
       debugPrint('[KioskSecurityService] Error checking foreground window: $e');
@@ -942,8 +1017,8 @@ class KioskSecurityService with WindowListener {
     // 3. Fallback windowManager focus
     windowManager.focus();
 
-    // 4. Trigger UI warning alert
-    securityAlertNotifier.value = alertMessage;
+    // 4. Trigger UI warning alert with deduplicated auto-clear timer
+    _showSecurityAlert(alertMessage, duration: const Duration(seconds: 3));
 
     // 5. Emit violation with per-process cooldown so the 200ms watchdog doesn't spam
     final throttleKey = 'unauthorized_app:${exeName.toLowerCase()}';
@@ -959,13 +1034,6 @@ class KioskSecurityService with WindowListener {
         cooldown: const Duration(seconds: 5),
       );
     }
-
-    // Auto clear alert banner after 3 seconds
-    Timer(const Duration(seconds: 3), () {
-      if (securityAlertNotifier.value == alertMessage) {
-        securityAlertNotifier.value = null;
-      }
-    });
   }
 
   @override
@@ -983,16 +1051,13 @@ class KioskSecurityService with WindowListener {
 
     if (_currentMode != AssessmentMode.normal) {
       const msg = 'Ujian sedang berlangsung! Aplikasi tidak dapat ditutup.';
-      securityAlertNotifier.value = msg;
+      _showSecurityAlert(msg, duration: const Duration(seconds: 3));
       violationCount++;
       _emitViolation(
         'app_exit',
         'Percobaan Menutup Aplikasi Saat Ujian',
         '$msg (Pelanggaran ke-$violationCount)',
       );
-      Timer(const Duration(seconds: 3), () {
-        securityAlertNotifier.value = null;
-      });
     } else {
       await exitApp();
     }
