@@ -4,7 +4,7 @@
 ; 2. Open this file in Inno Setup or run via scripts/build_windows.sh or scripts/build_windows.ps1
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.6+7"
+#define MyAppVersion "1.0.8+9"
 #endif
 
 #define MyAppName "ARA Assessment"
@@ -24,13 +24,13 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 AppCopyright=Copyright (C) 2026 {#MyAppPublisher}. All rights reserved.
-VersionInfoVersion=1.0.6.7
+VersionInfoVersion=1.0.8.9
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Desktop Installer
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}. All rights reserved.
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=1.0.6.7
+VersionInfoProductVersion=1.0.8.9
 VersionInfoProductTextVersion={#MyAppVersion}
 MinVersion=6.1sp1
 UninstallDisplayName={#MyAppName}

@@ -91,6 +91,15 @@ class AssessmentDetector {
         }
       }
 
+      function setStorageIfChanged(key, val) {
+        try {
+          if (!val) return;
+          if (localStorage.getItem(key) !== val) {
+            localStorage.setItem(key, val);
+          }
+        } catch (_) {}
+      }
+
       var lastContextSignature = '';
       function syncExamContextFromDOM() {
         try {
@@ -105,11 +114,11 @@ class AssessmentDetector {
           var responseID = (respEl && respEl.value) ? String(respEl.value).trim() : (localStorage.getItem('ara_last_response_id') || '');
           var baseUrl = resolvePortalBaseUrl();
 
-          if (userEl && userEl.value) localStorage.setItem('ara_last_user_id', userID);
-          if (examEl && examEl.value) localStorage.setItem('ara_last_exam_id', examID);
-          if (classEl && classEl.value) localStorage.setItem('ara_last_class_id', classID);
-          if (respEl && respEl.value) localStorage.setItem('ara_last_response_id', responseID);
-          if (baseUrl) localStorage.setItem('ara_last_base_url', baseUrl);
+          if (userEl && userEl.value) setStorageIfChanged('ara_last_user_id', userID);
+          if (examEl && examEl.value) setStorageIfChanged('ara_last_exam_id', examID);
+          if (classEl && classEl.value) setStorageIfChanged('ara_last_class_id', classID);
+          if (respEl && respEl.value) setStorageIfChanged('ara_last_response_id', responseID);
+          if (baseUrl) setStorageIfChanged('ara_last_base_url', baseUrl);
 
           var ctx = {
             baseUrl: baseUrl || localStorage.getItem('ara_last_base_url') || '',
@@ -394,15 +403,34 @@ class AssessmentDetector {
         } catch (_) {}
       }, true);
 
-      // Run detection when DOM is loaded and periodically every 2 seconds
+      // Event-driven detection (DOMContentLoaded, load, navigation, debounced DOM mutations)
+      // plus a low-overhead 4s fallback skipped whenever the document is hidden.
+      var detectDebounceTimer = null;
+      function scheduleDetectFromDOM() {
+        if (detectDebounceTimer) return;
+        detectDebounceTimer = setTimeout(function() {
+          detectDebounceTimer = null;
+          notifyDomReady();
+          detectStateFromDOM();
+        }, 250);
+      }
+
       document.addEventListener('DOMContentLoaded', function() {
         notifyDomReady();
         detectStateFromDOM();
+        try {
+          if (typeof MutationObserver === 'function' && document.body) {
+            var observer = new MutationObserver(scheduleDetectFromDOM);
+            observer.observe(document.body, { childList: true, subtree: false });
+          }
+        } catch (_) {}
       });
       window.addEventListener('load', function() {
         notifyDomReady();
         detectStateFromDOM();
       });
+      window.addEventListener('hashchange', scheduleDetectFromDOM);
+      window.addEventListener('popstate', scheduleDetectFromDOM);
       if (document.readyState === 'interactive' || document.readyState === 'complete') {
         setTimeout(function() {
           notifyDomReady();
@@ -410,9 +438,10 @@ class AssessmentDetector {
         }, 50);
       }
       setInterval(function() {
+        if (document.hidden) return;
         notifyDomReady();
         detectStateFromDOM();
-      }, 2000);
+      }, 4000);
     })();
   """;
 

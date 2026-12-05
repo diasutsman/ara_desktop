@@ -10,8 +10,20 @@ import 'package:flutter/foundation.dart';
 class FileLogger {
   FileLogger._();
 
+  static const int maxDailyLogBytes = 5 * 1024 * 1024; // 5 MB daily cap
+  static const Duration flushInterval = Duration(seconds: 5);
+
   static IOSink? _sink;
   static Timer? _flushTimer;
+  static bool _hasPendingWrites = false;
+  static int _writtenBytes = 0;
+
+  @visibleForTesting
+  static bool shouldFlushSink({required bool hasPendingWrites}) => hasPendingWrites;
+
+  @visibleForTesting
+  static bool exceedsDailyCap(int currentBytes, {int cap = maxDailyLogBytes}) =>
+      currentBytes >= cap;
 
   static String? get logDirectory {
     if (kIsWeb) return null;
@@ -35,17 +47,30 @@ class FileLogger {
       final now = DateTime.now();
       final day = '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
       final file = File('${dir.path}${Platform.pathSeparator}ara_$day.log');
+      _writtenBytes = file.existsSync() ? file.lengthSync() : 0;
       _sink = file.openWrite(mode: FileMode.append);
-      _sink!.writeln('===== ARA start ${now.toIso8601String()} pid=$pid os=${Platform.operatingSystemVersion} =====');
+      final header =
+          '===== ARA start ${now.toIso8601String()} pid=$pid os=${Platform.operatingSystemVersion} =====';
+      _sink!.writeln(header);
+      _writtenBytes += header.length + 1;
+      _hasPendingWrites = true;
 
       final original = debugPrint;
       debugPrint = (String? message, {int? wrapWidth}) {
         original(message, wrapWidth: wrapWidth);
+        if (_sink == null || exceedsDailyCap(_writtenBytes)) return;
         try {
-          _sink?.writeln('${DateTime.now().toIso8601String()} $message');
+          final line = '${DateTime.now().toIso8601String()} $message';
+          _sink?.writeln(line);
+          _writtenBytes += line.length + 1;
+          _hasPendingWrites = true;
         } catch (_) {}
       };
-      _flushTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+      // Only flush to disk when new log lines were actually written to avoid idle disk wakeups.
+      _flushTimer = Timer.periodic(flushInterval, (_) {
+        if (!shouldFlushSink(hasPendingWrites: _hasPendingWrites)) return;
+        _hasPendingWrites = false;
         _sink?.flush().catchError((Object _) {});
       });
     } catch (e) {
@@ -66,6 +91,8 @@ class FileLogger {
 
   static Future<void> close() async {
     _flushTimer?.cancel();
+    _flushTimer = null;
+    _hasPendingWrites = false;
     try {
       await _sink?.flush();
       await _sink?.close();

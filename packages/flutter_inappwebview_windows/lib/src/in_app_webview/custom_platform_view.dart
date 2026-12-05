@@ -287,12 +287,20 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
 
   PointerDeviceKind _pointerKind = PointerDeviceKind.unknown;
 
-  MouseCursor _cursor = SystemMouseCursors.basic;
+  final ValueNotifier<MouseCursor> _cursorNotifier =
+      ValueNotifier<MouseCursor>(SystemMouseCursors.basic);
 
   final _controller = CustomPlatformViewController();
   final _focusNode = FocusNode();
 
   StreamSubscription? _cursorSubscription;
+  Size? _lastReportedSize;
+  double? _lastReportedSizeScale;
+  Offset? _lastReportedPosition;
+  double? _lastReportedPositionScale;
+  Offset? _pendingCursorPos;
+  Offset? _lastSentCursorPos;
+  Timer? _cursorThrottleTimer;
 
   @override
   void initState() {
@@ -330,9 +338,9 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
     });
 
     _cursorSubscription = _controller._cursor.listen((cursor) {
-      setState(() {
-        _cursor = cursor;
-      });
+      if (_cursorNotifier.value != cursor) {
+        _cursorNotifier.value = cursor;
+      }
     });
   }
 
@@ -365,11 +373,12 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
                         // Ignoring hover events on touch for now
                         return;
                       }
-                      _controller._setCursorPos(ev.localPosition);
+                      _scheduleCursorPos(ev.localPosition);
                     },
                     onPointerDown: (ev) {
                       _reportSurfaceSize();
                       _reportWidgetPosition();
+                      _flushPendingCursorPos(ev.localPosition);
 
                       if (!_focusNode.hasFocus) {
                         _focusNode.requestFocus();
@@ -427,7 +436,7 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
                             ev.size,
                             ev.pressure);
                       } else {
-                        _controller._setCursorPos(ev.localPosition);
+                        _scheduleCursorPos(ev.localPosition);
                       }
                     },
                     onPointerSignal: (signal) {
@@ -440,14 +449,53 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
                       _controller._setScrollDelta(
                           ev.panDelta.dx, ev.panDelta.dy);
                     },
-                    child: MouseRegion(
-                        cursor: _cursor,
-                        child: Texture(
-                          textureId: _controller._textureId,
-                          filterQuality: widget.filterQuality,
-                        )),
+                    child: ValueListenableBuilder<MouseCursor>(
+                      valueListenable: _cursorNotifier,
+                      builder: (context, cursor, child) {
+                        return MouseRegion(
+                          cursor: cursor,
+                          child: child,
+                        );
+                      },
+                      child: Texture(
+                        textureId: _controller._textureId,
+                        filterQuality: widget.filterQuality,
+                      ),
+                    ),
                   )
                 : const SizedBox()));
+  }
+
+  void _scheduleCursorPos(Offset position) {
+    if (_lastSentCursorPos == position && _pendingCursorPos == null) {
+      return;
+    }
+    _pendingCursorPos = position;
+    if (_cursorThrottleTimer?.isActive ?? false) {
+      return;
+    }
+    _sendCursorPos(position);
+    _pendingCursorPos = null;
+    _cursorThrottleTimer = Timer(const Duration(milliseconds: 16), () {
+      final pending = _pendingCursorPos;
+      _pendingCursorPos = null;
+      if (mounted && pending != null && pending != _lastSentCursorPos) {
+        _sendCursorPos(pending);
+      }
+    });
+  }
+
+  void _flushPendingCursorPos(Offset position) {
+    _cursorThrottleTimer?.cancel();
+    _pendingCursorPos = null;
+    if (_lastSentCursorPos != position) {
+      _sendCursorPos(position);
+    }
+  }
+
+  void _sendCursorPos(Offset position) {
+    _lastSentCursorPos = position;
+    unawaited(_controller._setCursorPos(position));
   }
 
   void _reportSurfaceSize() async {
@@ -455,8 +503,13 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
     if (!mounted || !_controller.value.isInitialized) return;
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box != null && box.hasSize && box.size.width > 0 && box.size.height > 0) {
-      unawaited(_controller._setSize(
-          box.size, widget.scaleFactor ?? window.devicePixelRatio));
+      final scale = widget.scaleFactor ?? window.devicePixelRatio;
+      if (_lastReportedSize == box.size && _lastReportedSizeScale == scale) {
+        return;
+      }
+      _lastReportedSize = box.size;
+      _lastReportedSizeScale = scale;
+      unawaited(_controller._setSize(box.size, scale));
     }
   }
 
@@ -466,16 +519,24 @@ class _CustomPlatformViewState extends State<CustomPlatformView> {
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
     if (box != null && box.hasSize) {
       final position = box.localToGlobal(Offset.zero);
-      unawaited(_controller._setPosition(
-          position, widget.scaleFactor ?? window.devicePixelRatio));
+      final scale = widget.scaleFactor ?? window.devicePixelRatio;
+      if (_lastReportedPosition == position &&
+          _lastReportedPositionScale == scale) {
+        return;
+      }
+      _lastReportedPosition = position;
+      _lastReportedPositionScale = scale;
+      unawaited(_controller._setPosition(position, scale));
     }
   }
 
   @override
   void dispose() {
-    super.dispose();
+    _cursorThrottleTimer?.cancel();
     _cursorSubscription?.cancel();
+    _cursorNotifier.dispose();
     _controller.dispose();
     _focusNode.dispose();
+    super.dispose();
   }
 }

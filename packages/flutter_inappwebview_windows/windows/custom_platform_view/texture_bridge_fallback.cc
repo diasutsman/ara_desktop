@@ -35,6 +35,9 @@ namespace flutter_inappwebview_plugin
 
     auto device_context = graphics_context_->d3d_device_context();
     auto staging_texture = staging_texture_.get();
+    if (!staging_texture || !device_context) {
+      return;
+    }
 
     if (is_exact_size) {
       device_context->CopyResource(staging_texture, src_texture.get());
@@ -132,8 +135,12 @@ namespace flutter_inappwebview_plugin
       return nullptr;
     }
 
-    if (last_frame_) {
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+    // Skip redundant D3D11 staging CopyResource + Map + CPU swizzle when Flutter repaints
+    // overlays/tooltips/banners without a new WebView2 frame having arrived.
+    if (last_frame_ && frame_dirty_) {
       ProcessFrame(last_frame_);
+      frame_dirty_ = false;
     }
 
     auto buffer = pixel_buffer_.get();
