@@ -45,3 +45,7 @@ app.*.map.json
 
 # FVM
 .fvm/
+
+# Automated E2E Videos & Test Coverage
+e2e_videos/
+coverage/
