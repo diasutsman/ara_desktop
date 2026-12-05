@@ -38,11 +38,12 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-# Clean up Release flutter_windows.dll from windows\flutter\ephemeral so a subsequent
-# `fvm flutter run -d windows` (Debug mode) regenerates the Debug JIT engine DLL cleanly!
+# Clean up Release flutter_windows.dll + flutter_build unpack stamps so a subsequent
+# `fvm flutter run -d windows` (Debug mode) unpacks Debug cpp_client_wrapper & DLL cleanly!
 Remove-Item -Force "windows\flutter\ephemeral\flutter_windows.dll*" -ErrorAction SilentlyContinue
 Remove-Item -Force "build\windows\x64\runner\Debug\flutter_windows.dll" -ErrorAction SilentlyContinue
 Remove-Item -Force "build\windows\app.so" -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force ".dart_tool\flutter_build" -ErrorAction SilentlyContinue
 
 Write-Host "==> Detecting Inno Setup Compiler (ISCC)..." -ForegroundColor Yellow
 $IsccPath = $null
