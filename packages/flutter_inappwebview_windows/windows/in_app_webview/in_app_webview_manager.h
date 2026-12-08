@@ -10,8 +10,10 @@
 #include <winrt/base.h>
 
 #include "../custom_platform_view/custom_platform_view.h"
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
 #include "../custom_platform_view/graphics_context.h"
 #include "../custom_platform_view/util/rohelper.h"
+#endif
 #include "../flutter_inappwebview_windows_plugin.h"
 #include "../types/channel_delegate.h"
 #include "../types/new_window_requested_args.h"
@@ -31,6 +33,7 @@ namespace flutter_inappwebview_plugin
     int64_t windowAutoincrementId = 0;
 
     bool isSupported() const { return valid_; }
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
     bool isGraphicsCaptureSessionSupported();
     GraphicsContext* graphics_context() const
     {
@@ -41,6 +44,7 @@ namespace flutter_inappwebview_plugin
     {
       return compositor_;
     }
+#endif
 
     InAppWebViewManager(const FlutterInappwebviewWindowsPlugin* plugin);
     ~InAppWebViewManager();
@@ -52,11 +56,17 @@ namespace flutter_inappwebview_plugin
     void createInAppWebView(const flutter::EncodableMap* arguments, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
     void disposeKeepAlive(const std::string& keepAliveId);
   private:
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
     inline static std::shared_ptr<rx::RoHelper> rohelper_ = nullptr;
     inline static winrt::com_ptr<ABI::Windows::System::IDispatcherQueueController>
       dispatcher_queue_controller_ = nullptr;
     inline static std::unique_ptr<GraphicsContext> graphics_context_ = nullptr;
     inline static winrt::com_ptr<ABI::Windows::UI::Composition::ICompositor> compositor_ = nullptr;
+#else
+    int64_t nextViewId_ = 1;
+    int topLevelWindowProcDelegateId_ = -1;
+    HBRUSH containerBgBrush_ = nullptr;
+#endif
     WNDCLASS windowClass_ = {};
     inline static bool valid_ = false;
   };

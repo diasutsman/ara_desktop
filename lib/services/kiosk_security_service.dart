@@ -51,6 +51,7 @@ class KioskSecurityService with WindowListener {
     modeNotifier.value = mode;
     _hasRecordedCurrentPauseViolation = false;
     resetWatchdogCache();
+    resetBlockedWindowState();
     if (mode == AssessmentMode.normal && isOfficeSessionActive) {
       markOfficeSessionEnded();
     }
@@ -58,7 +59,13 @@ class KioskSecurityService with WindowListener {
 
   final ValueNotifier<AssessmentMode> modeNotifier = ValueNotifier<AssessmentMode>(AssessmentMode.normal);
   final ValueNotifier<String?> securityAlertNotifier = ValueNotifier<String?>(null);
+
+  /// Non-null while an elevated/admin window (UIPI-protected, e.g. Server Manager)
+  /// remains in front of ARA during an exam. WebViewScreen hides the native WebView2 HWND
+  /// and shows a blocking privacy curtain until the participant closes it and returns.
+  final ValueNotifier<String?> elevatedWindowBlockingNotifier = ValueNotifier<String?>(null);
   VoidCallback? onRefreshRequested;
+  VoidCallback? onSupervisorShortcutRequested;
 
   /// Callback invoked whenever a security/proctoring violation is detected in ARA Desktop/Mobile.
   void Function(String violationType, String violationLabel, String description, String source)? onViolationDetected;
@@ -270,6 +277,9 @@ class KioskSecurityService with WindowListener {
   // stays inside the exact same verified allowed window (e.g., Word/PowerPoint during essay).
   // Re-verifies every 10 ticks (2 seconds) as defense-in-depth.
   static const int _watchdogReverifyEveryTicks = 10;
+  static const int _maxConsecutiveFailedTakeovers = 2;
+  static const Duration _nonElevatedRetryCooldown = Duration(milliseconds: 1500);
+  static const Duration _elevatedViolationHeartbeat = Duration(seconds: 30);
   int _lastAllowedHwnd = 0;
   int _lastAllowedPid = 0;
   AssessmentMode? _lastAllowedMode;
@@ -277,11 +287,150 @@ class KioskSecurityService with WindowListener {
   Pointer<DWORD>? _pidBuffer;
 
   @visibleForTesting
+  DateTime Function() watchdogNowProvider = DateTime.now;
+
+  // UIPI / uncontrollable window backoff state:
+  // - Genuinely elevated/admin windows (UIPI higher-integrity): latch active takeover off
+  //   until ARA regains focus, cover exam with privacy curtain, and emit 30s heartbeat violations.
+  // - Non-elevated windows (e.g., Chrome during transient titlebar drag/menu): NEVER permanently
+  //   latch; apply a bounded 1.5s retry cooldown so normal apps are always minimized once released.
+  int _elevatedHwnd = 0;
+  int _elevatedPid = 0;
+  int _nonElevatedBackoffHwnd = 0;
+  int _nonElevatedBackoffPid = 0;
+  DateTime? _nonElevatedRetryAfter;
+  int _lastAttemptedBlockHwnd = 0;
+  int _lastAttemptedBlockPid = 0;
+  int _consecutiveFailedTakeovers = 0;
+  int _emittedUncontrollableHwnd = 0;
+  int _emittedUncontrollablePid = 0;
+  DateTime? _lastElevatedHeartbeatAt;
+  bool _isBlockInFlight = false;
+
+  @visibleForTesting
   void resetWatchdogCache() {
     _lastAllowedHwnd = 0;
     _lastAllowedPid = 0;
     _lastAllowedMode = null;
     _cachedAllowedTicks = 0;
+  }
+
+  @visibleForTesting
+  void resetBlockedWindowState() {
+    _elevatedHwnd = 0;
+    _elevatedPid = 0;
+    _nonElevatedBackoffHwnd = 0;
+    _nonElevatedBackoffPid = 0;
+    _nonElevatedRetryAfter = null;
+    _lastAttemptedBlockHwnd = 0;
+    _lastAttemptedBlockPid = 0;
+    _consecutiveFailedTakeovers = 0;
+    _emittedUncontrollableHwnd = 0;
+    _emittedUncontrollablePid = 0;
+    _lastElevatedHeartbeatAt = null;
+    if (elevatedWindowBlockingNotifier.value != null) {
+      elevatedWindowBlockingNotifier.value = null;
+    }
+    // IMPORTANT: Never reset `_isBlockInFlight` here — only `_blockUnauthorizedWindow`'s
+    // `finally` block owns `_isBlockInFlight` to prevent concurrent IPC races.
+  }
+
+  /// True when `(hwndAddress, pid)` is confirmed UIPI-elevated and currently latched.
+  @visibleForTesting
+  bool isElevatedWindowLatched({
+    required int hwndAddress,
+    required int pid,
+  }) {
+    return hwndAddress != 0 && _elevatedHwnd == hwndAddress && _elevatedPid == pid;
+  }
+
+  /// Returns false when `(hwndAddress, pid)` is currently suppressed from active minimize/takeover:
+  /// - Elevated (UIPI) windows stay latched until ARA regains focus (no 200ms flicker loop).
+  /// - Non-elevated windows pause only for [_nonElevatedRetryCooldown] (1.5s) then retry.
+  @visibleForTesting
+  bool shouldAttemptActiveTakeover({
+    required int hwndAddress,
+    required int pid,
+  }) {
+    if (hwndAddress == 0) return false;
+    if (_elevatedHwnd == hwndAddress && _elevatedPid == pid) {
+      return false;
+    }
+    if (_nonElevatedBackoffHwnd == hwndAddress &&
+        _nonElevatedBackoffPid == pid &&
+        _nonElevatedRetryAfter != null) {
+      if (watchdogNowProvider().isBefore(_nonElevatedRetryAfter!)) {
+        return false;
+      }
+      // Cooldown expired -> allow retry against non-elevated window!
+      _nonElevatedBackoffHwnd = 0;
+      _nonElevatedBackoffPid = 0;
+      _nonElevatedRetryAfter = null;
+      _consecutiveFailedTakeovers = 0;
+    }
+    return true;
+  }
+
+  /// Updates backoff state after an active block/takeover attempt.
+  @visibleForTesting
+  void recordTakeoverOutcome({
+    required int hwndAddress,
+    required int pid,
+    required bool elevated,
+    required bool foregroundAcquired,
+  }) {
+    if (hwndAddress == 0) return;
+    if (elevated) {
+      _elevatedHwnd = hwndAddress;
+      _elevatedPid = pid;
+      _nonElevatedBackoffHwnd = 0;
+      _nonElevatedBackoffPid = 0;
+      _nonElevatedRetryAfter = null;
+      _lastAttemptedBlockHwnd = hwndAddress;
+      _lastAttemptedBlockPid = pid;
+      _consecutiveFailedTakeovers = _maxConsecutiveFailedTakeovers;
+      return;
+    }
+    if (foregroundAcquired) {
+      resetBlockedWindowState();
+      return;
+    }
+    if (_lastAttemptedBlockHwnd == hwndAddress && _lastAttemptedBlockPid == pid) {
+      _consecutiveFailedTakeovers++;
+    } else {
+      _lastAttemptedBlockHwnd = hwndAddress;
+      _lastAttemptedBlockPid = pid;
+      _consecutiveFailedTakeovers = 1;
+    }
+    if (_consecutiveFailedTakeovers >= _maxConsecutiveFailedTakeovers) {
+      // Non-elevated window (e.g., hung or mid-titlebar-drag): use bounded cooldown, NEVER permanent latch!
+      _nonElevatedBackoffHwnd = hwndAddress;
+      _nonElevatedBackoffPid = pid;
+      _nonElevatedRetryAfter = watchdogNowProvider().add(_nonElevatedRetryCooldown);
+    }
+  }
+
+  /// Returns true when a violation should be emitted for an elevated/UIPI window:
+  /// once immediately on focus switch, and at most once per [_elevatedViolationHeartbeat] (30s)
+  /// if the participant leaves the elevated window open.
+  @visibleForTesting
+  bool claimUncontrollableWindowViolation({
+    required int hwndAddress,
+    required int pid,
+  }) {
+    final now = watchdogNowProvider();
+    if (_emittedUncontrollableHwnd == hwndAddress && _emittedUncontrollablePid == pid) {
+      if (_lastElevatedHeartbeatAt != null &&
+          now.difference(_lastElevatedHeartbeatAt!) < _elevatedViolationHeartbeat) {
+        return false;
+      }
+      _lastElevatedHeartbeatAt = now;
+      return true;
+    }
+    _emittedUncontrollableHwnd = hwndAddress;
+    _emittedUncontrollablePid = pid;
+    _lastElevatedHeartbeatAt = now;
+    return true;
   }
 
   @visibleForTesting
@@ -313,10 +462,23 @@ class KioskSecurityService with WindowListener {
     _cachedAllowedTicks = 0;
   }
 
-  bool isDevMode = kDebugMode;
-  bool devBypassLockdown = false;
+  bool _isDevMode = kDebugMode;
+  bool get isDevMode => EnvConfig.isReleaseHardened ? false : _isDevMode;
+  set isDevMode(bool val) {
+    _isDevMode = EnvConfig.isReleaseHardened ? false : val;
+  }
+
+  bool _devBypassLockdown = false;
+  bool get devBypassLockdown => EnvConfig.isReleaseHardened ? false : _devBypassLockdown;
+  set devBypassLockdown(bool val) {
+    _devBypassLockdown = EnvConfig.isReleaseHardened ? false : val;
+  }
 
   Future<void> setManualMode(AssessmentMode mode) async {
+    if (EnvConfig.isReleaseHardened && mode == AssessmentMode.normal) {
+      debugPrint('[KioskSecurityService] Release hardened: blocked manual unlock to Normal mode.');
+      return;
+    }
     isManualOverride = true;
     manualOverrideNotifier.value = true;
     debugPrint('[KioskSecurityService] Manual Mode Lock engaged: $mode');
@@ -367,8 +529,8 @@ class KioskSecurityService with WindowListener {
     'heidisql.exe',
   };
 
-  // Allowed executables in essay / utilities mode (case-insensitive)
-  final Set<String> _essayWhitelist = {
+  // Office executables + Click-to-Run helpers (ALL require drive-root anchored trusted install paths).
+  static const Set<String> _officeExecutables = {
     'winword.exe',
     'excel.exe',
     'powerpnt.exe',
@@ -377,43 +539,90 @@ class KioskSecurityService with WindowListener {
     'wpp.exe',
     'soffice.exe',
     'soffice.bin',
-    // Office helper processes that can own the first foreground window when PowerPoint/Word start
-    // (Click-to-Run bootstrap, update/activation prompts, Office sign-in broker). Blocking these
-    // minimizes the Office modal and leaves the app waiting invisibly.
     'officeclicktorun.exe',
     'officec2rclient.exe',
     'sdxhelper.exe',
     'msoia.exe',
-    'microsoft.aad.brokerplugin.exe',
-    // Essential Windows OS & WebView2 components (file picker, camera/media host, UAC)
-    'msedgewebview2.exe',
-    'pickerhost.exe',
-    'credentialuibroker.exe',
-    'consent.exe',
-    'explorer.exe',
+  };
+
+  // Minimal Windows OS system helpers allowed ONLY from anchored Windows system folders.
+  static const Set<String> _windowsSystem32Helpers = {
     'dwm.exe',
-    'taskhostw.exe',
-    'textinputhost.exe',
-    'shellexperiencehost.exe',
-    'searchhost.exe',
-    'startmenuexperiencehost.exe',
     'ctfmon.exe',
   };
 
-  DateTime? _cameraSettingsAllowedUntil;
+  static const Set<String> _windowsSystemAppHelpers = {
+    'textinputhost.exe',
+    'microsoft.aad.brokerplugin.exe',
+  };
 
-  void allowTemporaryCameraSettingsWindow({Duration duration = const Duration(seconds: 90)}) {
-    _cameraSettingsAllowedUntil = DateTime.now().add(duration);
+  // Allowed executables in exam mode (case-insensitive).
+  // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+  // NEVER whitelist searchhost.exe, startmenuexperiencehost.exe, shellexperiencehost.exe,
+  // msedgewebview2.exe, consent.exe, or pickerhost.exe globally, and NEVER trust user-writable
+  // directories (like %TEMP% or %LOCALAPPDATA%\Kingsoft) for any whitelisted executable.
+  final Set<String> _essayWhitelist = {
+    ..._officeExecutables,
+    ..._windowsSystem32Helpers,
+    ..._windowsSystemAppHelpers,
+  };
+
+  static final RegExp _driveRootPattern = RegExp(r'^[a-z]:\\');
+
+  /// Verifies that a whitelisted executable runs from a drive-root anchored, admin-protected
+  /// system/Office installation folder (prevents `%TEMP%\sdxhelper.exe`,
+  /// `C:\Users\...\Desktop\Program Files\Microsoft Office\winword.exe`, or `%LOCALAPPDATA%\Kingsoft\...`).
+  @visibleForTesting
+  static bool isTrustedWhitelistedExecutablePath(String exeName, String fullPath) {
+    final normalized = fullPath.trim().toLowerCase().replaceAll('/', '\\');
+    if (normalized.isEmpty) return true;
+    if (!_driveRootPattern.hasMatch(normalized)) return false;
+    if (normalized.contains(r'\..\') || normalized.endsWith(r'\..')) return false;
+
+    final withoutDrive = normalized.substring(2); // starts with '\'
+    final lowerExe = exeName.toLowerCase();
+
+    if (_officeExecutables.contains(lowerExe)) {
+      return withoutDrive.startsWith(r'\program files\microsoft office\') ||
+          withoutDrive.startsWith(r'\program files (x86)\microsoft office\') ||
+          withoutDrive.startsWith(r'\program files\common files\microsoft shared\clicktorun\') ||
+          withoutDrive.startsWith(r'\program files (x86)\common files\microsoft shared\clicktorun\') ||
+          withoutDrive.startsWith(r'\program files\windowsapps\microsoft.office') ||
+          withoutDrive.startsWith(r'\program files\libreoffice\') ||
+          withoutDrive.startsWith(r'\program files (x86)\libreoffice\') ||
+          withoutDrive.startsWith(r'\program files\wps office\') ||
+          withoutDrive.startsWith(r'\program files (x86)\wps office\');
+    }
+    if (_windowsSystem32Helpers.contains(lowerExe)) {
+      return withoutDrive.startsWith(r'\windows\system32\') ||
+          withoutDrive.startsWith(r'\windows\syswow64\');
+    }
+    if (_windowsSystemAppHelpers.contains(lowerExe)) {
+      return withoutDrive.startsWith(r'\windows\systemapps\') ||
+          withoutDrive.startsWith(r'\windows\system32\') ||
+          withoutDrive.startsWith(r'\windows\immersivecontrolpanel\');
+    }
+    return false;
   }
+
+  /// Backwards-compatible alias for unit tests.
+  @visibleForTesting
+  static bool isTrustedOfficeExecutablePath(String fullPath) =>
+      isTrustedWhitelistedExecutablePath('winword.exe', fullPath);
 
   Future<Map<String, dynamic>> forceWindowsCameraAccess({bool elevateIfBlocked = false}) async {
     if (kIsWeb || !Platform.isWindows) {
-      return const {'hkcuAllowed': true, 'hklmBlocked': false, 'subkeysUpdated': 0};
+      return const {
+        'hkcuAllowed': true,
+        'hklmBlocked': false,
+        'hklmConsentBlocked': false,
+        'groupPolicyBlocked': false,
+        'uacCancelled': false,
+        'timedOut': false,
+        'subkeysUpdated': 0,
+      };
     }
     try {
-      if (elevateIfBlocked) {
-        allowTemporaryCameraSettingsWindow(duration: const Duration(seconds: 45));
-      }
       final raw = await _kioskHookChannel.invokeMethod<dynamic>(
         'forceCameraAccess',
         {'elevateIfBlocked': elevateIfBlocked},
@@ -424,35 +633,67 @@ class KioskSecurityService with WindowListener {
     } catch (e) {
       debugPrint('[KioskSecurityService] Error invoking forceCameraAccess: $e');
     }
-    return const {'hkcuAllowed': false, 'hklmBlocked': false, 'subkeysUpdated': 0};
+    return const {
+      'hkcuAllowed': false,
+      'hklmBlocked': false,
+      'hklmConsentBlocked': false,
+      'groupPolicyBlocked': false,
+      'uacCancelled': false,
+      'timedOut': false,
+      'subkeysUpdated': 0,
+    };
   }
 
-  Future<void> openWindowsCameraPrivacySettings() async {
-    if (kIsWeb || !Platform.isWindows) return;
-    allowTemporaryCameraSettingsWindow(duration: const Duration(seconds: 90));
+  Future<String?> showWindowsUtilitiesMenu({required double x, required double y}) async {
+    if (kIsWeb || !Platform.isWindows) return null;
+    try {
+      final selected = await _kioskHookChannel.invokeMethod<String>(
+        'showUtilitiesMenu',
+        {'x': x, 'y': y},
+      );
+      if (selected != null && selected.isNotEmpty) {
+        return selected;
+      }
+    } catch (e) {
+      debugPrint('[KioskSecurityService] Error showing native Utilities menu: $e');
+    }
+    return null;
+  }
+
+  /// Opens Windows Camera Privacy Settings ONLY outside active exams.
+  /// Opening Windows Settings during an exam exposes proxy/time/uninstall/Edge links.
+  Future<bool> openWindowsCameraPrivacySettings() async {
+    if (kIsWeb || !Platform.isWindows) return false;
+    if (_currentMode != AssessmentMode.normal) {
+      debugPrint('[KioskSecurityService] Blocked opening Windows Settings during active exam.');
+      return false;
+    }
     try {
       await _kioskHookChannel.invokeMethod<dynamic>('openWindowsCameraSettings');
+      return true;
     } catch (e) {
       debugPrint('[KioskSecurityService] Error opening Windows camera settings: $e');
+      return false;
     }
   }
 
-  // Legitimate Windows OS Shell classes that may be active during desktop/taskbar interaction
+  // Strictly minimal Windows OS desktop/taskbar classes allowed when shell briefly takes focus
   static final Set<String> allowedShellClasses = {
     'Shell_TrayWnd',
     'Shell_SecondaryTrayWnd',
     'Progman',
     'WorkerW',
-    'Windows.UI.Core.CoreWindow',
     'TextInputHost',
-    'StartMenuExperienceHost',
   };
 
-  Future<void> _setKioskHook(bool enabled) async {
+  Future<void> _setKioskHook(bool enabled, {bool allowAltTab = false}) async {
     if (kIsWeb || !Platform.isWindows) return;
     try {
-      await _kioskHookChannel.invokeMethod('setHook', {'enabled': enabled});
-      debugPrint('[KioskSecurityService] Win32 WH_KEYBOARD_LL hook set to: $enabled');
+      await _kioskHookChannel.invokeMethod('setHook', {
+        'enabled': enabled,
+        'allowAltTab': allowAltTab,
+      });
+      debugPrint('[KioskSecurityService] Win32 WH_KEYBOARD_LL hook set to: $enabled (allowAltTab: $allowAltTab)');
     } catch (e) {
       debugPrint('[KioskSecurityService] Error invoking kiosk hook: $e');
     }
@@ -488,6 +729,9 @@ class KioskSecurityService with WindowListener {
         } else if (call.method == 'onRefreshRequested') {
           debugPrint('[KioskSecurityService] Native Win32 Menu triggered refresh');
           onRefreshRequested?.call();
+        } else if (call.method == 'onSupervisorShortcut') {
+          debugPrint('[KioskSecurityService] Native Win32 supervisor shortcut triggered');
+          onSupervisorShortcutRequested?.call();
         }
       });
     } else if (!kIsWeb && Platform.isMacOS) {
@@ -540,6 +784,7 @@ class KioskSecurityService with WindowListener {
     _alertClearTimer?.cancel();
     _alertClearTimer = null;
     resetWatchdogCache();
+    resetBlockedWindowState();
     if (_pidBuffer != null) {
       calloc.free(_pidBuffer!);
       _pidBuffer = null;
@@ -587,6 +832,10 @@ class KioskSecurityService with WindowListener {
   }
 
   Future<void> toggleDevBypassLockdown() async {
+    if (EnvConfig.isReleaseHardened) {
+      debugPrint('[KioskSecurityService] Release hardened: blocked toggleDevBypassLockdown.');
+      return;
+    }
     devBypassLockdown = !devBypassLockdown;
     EnvConfig().devBypassLockdown = devBypassLockdown;
     debugPrint('[KioskSecurityService] devBypassLockdown is now: $devBypassLockdown');
@@ -606,7 +855,7 @@ class KioskSecurityService with WindowListener {
       } else if (_currentMode == AssessmentMode.exam ||
                  _currentMode == AssessmentMode.strictExam ||
                  _currentMode == AssessmentMode.essayExam) {
-        await _setKioskHook(false);
+        await _setKioskHook(true, allowAltTab: true);
         await _setWindowLock(true);
         await windowManager.setTitleBarStyle(TitleBarStyle.normal);
         await windowManager.setResizable(false);
@@ -702,10 +951,10 @@ class KioskSecurityService with WindowListener {
         case AssessmentMode.strictExam:
         case AssessmentMode.essayExam:
           // Unified exam mode:
-          // 1. Unhook Alt+Tab to allow switching between ARA, Word, Excel, and PowerPoint
-          await _setKioskHook(false);
-          // 2. Lock window controls so ARA cannot be closed, minimized, or resized (native WS_SYSMENU stripped)
+          // 1. Engage selective keyboard hook (blocks Win/Win+Tab/Win+Shift+S/Win+D/Win+R/Win+E/
+          //    Ctrl+Esc/Alt+Esc/Alt+F4/PrintScreen while keeping Alt+Tab active for Word/PPT).
           if (!devBypassLockdown) {
+            await _setKioskHook(true, allowAltTab: true);
             await _setWindowLock(true);
             await windowManager.setTitleBarStyle(TitleBarStyle.normal);
             await windowManager.setResizable(false);
@@ -720,6 +969,7 @@ class KioskSecurityService with WindowListener {
             await windowManager.setAlwaysOnTop(false);
             await windowManager.setPreventClose(!isDevMode);
           } else {
+            await _setKioskHook(false);
             await _setWindowLock(false);
             await windowManager.setTitleBarStyle(TitleBarStyle.normal);
             await windowManager.setResizable(true);
@@ -799,11 +1049,13 @@ class KioskSecurityService with WindowListener {
     _watchdogTimer?.cancel();
     _watchdogTimer = null;
     resetWatchdogCache();
+    resetBlockedWindowState();
   }
 
   void _checkForegroundWindow() {
     if (kIsWeb || !Platform.isWindows) return;
     if (_currentMode == AssessmentMode.normal) return;
+    if (_isBlockInFlight) return;
 
     try {
       final hwnd = GetForegroundWindow();
@@ -814,9 +1066,15 @@ class KioskSecurityService with WindowListener {
       GetWindowThreadProcessId(hwnd, pProcessId);
       final activePid = pProcessId.value;
 
-      // If active process is our own application, everything is valid
-      final isOwnProcess = (activePid == _ownProcessId || activePid == 0);
+      // Handle PID == 0 separately: never treat as our own process (prevents fail-open latch reset).
+      if (activePid == 0) {
+        return;
+      }
+
+      // If active process is our own application, everything is valid — reset any UIPI latch & curtain
+      final isOwnProcess = activePid == _ownProcessId;
       if (isOwnProcess) {
+        resetBlockedWindowState();
         return;
       }
 
@@ -831,26 +1089,58 @@ class KioskSecurityService with WindowListener {
         return;
       }
 
-      final processExe = _getProcessExecutable(activePid).toLowerCase();
+      // If this exact (HWND, PID) is already latched as elevated/UIPI-protected, do NOT spam
+      // minimize/AttachThreadInput every 200ms — only check 30s periodic violation heartbeat.
+      if (!shouldAttemptActiveTakeover(hwndAddress: hwnd.address, pid: activePid)) {
+        if (isElevatedWindowLatched(hwndAddress: hwnd.address, pid: activePid) &&
+            claimUncontrollableWindowViolation(hwndAddress: hwnd.address, pid: activePid)) {
+          final label = elevatedWindowBlockingNotifier.value ?? 'Aplikasi administrator masih terbuka';
+          violationCount++;
+          _emitViolation(
+            'unauthorized_app',
+            'Aplikasi Terproteksi Masih Terbuka',
+            '$label (Pelanggaran ke-$violationCount)',
+            cooldown: const Duration(seconds: 25),
+          );
+        }
+        return;
+      }
+
+      final processFullPath = _getProcessFullPath(activePid);
+      final processExe = _extractExeName(processFullPath).toLowerCase();
       final className = _getWindowClassName(hwnd);
-      final windowTitle = _getWindowTitle(hwnd);
+      // Lazy Win32 queries: only check GW_OWNER for WebView2 #32770 dialogs, and only query
+      // GetWindowText if a blocked elevated process has an empty executable path.
+      final isOwnedByOwnProcess =
+          (processExe == 'msedgewebview2.exe' && className == '#32770')
+              ? _isWindowOwnedByOwnProcess(hwnd)
+              : false;
 
       final evaluation = evaluateWindowPolicy(
         mode: _currentMode,
         processExe: processExe,
+        processFullPath: processFullPath,
         className: className,
-        windowTitle: windowTitle,
+        windowTitle: '',
         isOwnProcess: isOwnProcess,
+        isOwnedByOwnProcess: isOwnedByOwnProcess,
         isDevBypass: devBypassLockdown,
       );
 
       if (evaluation.isBlocked) {
         resetWatchdogCache();
+        final windowTitle = processExe.isEmpty ? _getWindowTitle(hwnd) : '';
         final displayName = processExe.isNotEmpty
             ? processExe
             : (windowTitle.isNotEmpty ? windowTitle : (className.isNotEmpty ? className : 'Aplikasi Sistem Terproteksi'));
-        _blockUnauthorizedWindow(hwnd, displayName, evaluation.reason);
+        unawaited(_blockUnauthorizedWindow(hwnd, activePid, displayName, evaluation.reason));
       } else {
+        // Clicking the Taskbar (explorer.exe Shell_TrayWnd) must NOT dismiss the elevated-window
+        // privacy curtain while an admin window remains visible beside ARA; only reset once
+        // foreground genuinely returns to ARA (above) or a verified allowed Office application.
+        if (processExe != 'explorer.exe' && processExe.isNotEmpty) {
+          resetBlockedWindowState();
+        }
         recordAllowedWindowCache(
           hwndAddress: hwnd.address,
           pid: activePid,
@@ -895,6 +1185,8 @@ class KioskSecurityService with WindowListener {
     required String windowTitle,
     required bool isOwnProcess,
     required bool isDevBypass,
+    String processFullPath = '',
+    bool isOwnedByOwnProcess = false,
   }) {
     if (isOwnProcess) {
       return const SecurityPolicyEvaluation(WindowAction.allow, 'Own process');
@@ -902,13 +1194,12 @@ class KioskSecurityService with WindowListener {
 
     final lowerExe = processExe.toLowerCase();
 
-    if (isDevMode && isDevBypass && _devWhitelist.contains(lowerExe)) {
+    if (!EnvConfig.isReleaseHardened && isDevMode && isDevBypass && _devWhitelist.contains(lowerExe)) {
       return const SecurityPolicyEvaluation(WindowAction.allow, 'Dev whitelist bypass');
     }
 
-    // 1. Handle Empty Executable (Elevated/Admin Processes like Device Manager, Regedit, MMC)
+    // 1. Handle Empty Executable (Elevated/Admin Processes like Device Manager, Regedit, MMC, Server Manager)
     if (lowerExe.isEmpty) {
-      // Only permit legitimate Windows OS shell desktop/taskbar classes
       if (allowedShellClasses.contains(className)) {
         return const SecurityPolicyEvaluation(WindowAction.allow, 'System shell infrastructure');
       }
@@ -918,37 +1209,49 @@ class KioskSecurityService with WindowListener {
       );
     }
 
-    // 2. Unified Exam Mode: Word, Excel, PowerPoint, and system shell permitted; all other apps blocked
+    // 2. Unified Exam Mode: trusted Office apps and minimal shell only; everything else blocked
     if (mode == AssessmentMode.exam ||
         mode == AssessmentMode.strictExam ||
         mode == AssessmentMode.essayExam) {
-      // Handle explorer.exe: Distinguish Taskbar/Desktop vs File Explorer (CabinetWClass) and Run dialog
+      // Handle explorer.exe via STRICT allowlist (blocks File Explorer, Run in ANY language,
+      // Task View / MultitaskingViewFrame, Taskbar flyouts, etc.)
       if (lowerExe == 'explorer.exe') {
+        if (allowedShellClasses.contains(className)) {
+          return const SecurityPolicyEvaluation(WindowAction.allow, 'Windows shell infrastructure');
+        }
         if (className == 'CabinetWClass' || className == 'ExploreWClass') {
           return const SecurityPolicyEvaluation(
             WindowAction.block,
             'File Explorer diblokir! Anda tidak diizinkan membuka folder/file selama sesi ujian.',
           );
         }
-        if (className == '#32770' &&
-            (windowTitle.toLowerCase().contains('run') || windowTitle.toLowerCase().contains('jalankan'))) {
+        if (className == '#32770') {
           return const SecurityPolicyEvaluation(
             WindowAction.block,
             'Kotak dialog Run diblokir selama sesi ujian!',
           );
         }
-        return const SecurityPolicyEvaluation(WindowAction.allow, 'Windows shell infrastructure');
+        return SecurityPolicyEvaluation(
+          WindowAction.block,
+          'Jendela shell Windows ($className) diblokir selama sesi ujian.',
+        );
+      }
+
+      // Allow native file upload picker dialog ONLY when directly owned by ARA's own window
+      if (lowerExe == 'msedgewebview2.exe' && className == '#32770' && isOwnedByOwnProcess) {
+        return const SecurityPolicyEvaluation(WindowAction.allow, 'Own WebView2 modal dialog');
       }
 
       final isWhitelisted = _essayWhitelist.contains(lowerExe);
       if (isWhitelisted) {
+        if (processFullPath.isNotEmpty &&
+            !isTrustedWhitelistedExecutablePath(lowerExe, processFullPath)) {
+          return SecurityPolicyEvaluation(
+            WindowAction.block,
+            'Aplikasi "$lowerExe" dari lokasi tidak resmi diblokir! Hanya aplikasi resmi di direktori sistem/Office terproteksi yang diizinkan.',
+          );
+        }
         return const SecurityPolicyEvaluation(WindowAction.allow, 'Exam whitelist');
-      }
-
-      if (_cameraSettingsAllowedUntil != null &&
-          DateTime.now().isBefore(_cameraSettingsAllowedUntil!) &&
-          (lowerExe == 'systemsettings.exe' || lowerExe == 'applicationframehost.exe')) {
-        return const SecurityPolicyEvaluation(WindowAction.allow, 'Temporary camera privacy settings');
       }
 
       return SecurityPolicyEvaluation(
@@ -960,9 +1263,33 @@ class KioskSecurityService with WindowListener {
     return const SecurityPolicyEvaluation(WindowAction.allow, 'Normal mode');
   }
 
-  String _getProcessExecutable(int pid) {
+  bool _isWindowOwnedByOwnProcess(HWND hwnd) {
+    if (hwnd.address == 0 || _ownProcessId <= 0) return false;
+    try {
+      final ownerRes = GetWindow(hwnd, GW_OWNER);
+      final owner = ownerRes.value;
+      if (owner.address == 0) return false;
+      final ownerPidBuf = calloc<DWORD>();
+      try {
+        GetWindowThreadProcessId(owner, ownerPidBuf);
+        return ownerPidBuf.value == _ownProcessId;
+      } finally {
+        calloc.free(ownerPidBuf);
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  String _extractExeName(String fullPath) {
+    if (fullPath.isEmpty) return '';
+    final parts = fullPath.split(Platform.pathSeparator);
+    return parts.isNotEmpty ? parts.last : fullPath;
+  }
+
+  String _getProcessFullPath(int pid) {
     if (pid <= 0) return '';
-    var processName = '';
+    var fullPath = '';
 
     final openResult = OpenProcess(
       PROCESS_QUERY_LIMITED_INFORMATION,
@@ -983,9 +1310,7 @@ class KioskSecurityService with WindowListener {
           size,
         );
         if (queryResult.value) {
-          final fullPath = buffer.toDartString();
-          final parts = fullPath.split(Platform.pathSeparator);
-          processName = parts.isNotEmpty ? parts.last : fullPath;
+          fullPath = buffer.toDartString();
         }
       } finally {
         calloc.free(buffer);
@@ -993,46 +1318,91 @@ class KioskSecurityService with WindowListener {
         CloseHandle(hProcess);
       }
     }
-    return processName;
+    return fullPath;
   }
 
-  void _blockUnauthorizedWindow(HWND hwnd, String exeName, String alertMessage) {
-    debugPrint('[KioskSecurityService] Unauthorized app detected: $exeName. Minimizing and seizing foreground for ARA...');
-
-    // 1. Double-action minimize: PostMessage WM_SYSCOMMAND SC_MINIMIZE for UWP ApplicationFrameHost & ShowWindow SW_MINIMIZE
+  Future<void> _blockUnauthorizedWindow(
+    HWND hwnd,
+    int targetPid,
+    String exeName,
+    String alertMessage,
+  ) async {
+    if (_isBlockInFlight) return;
+    _isBlockInFlight = true;
     try {
-      PostMessage(hwnd, WM_SYSCOMMAND, const WPARAM(SC_MINIMIZE), const LPARAM(0));
-      ShowWindow(hwnd, SW_MINIMIZE);
-    } catch (e) {
-      debugPrint('[KioskSecurityService] Error minimizing unauthorized window: $e');
-    }
+      debugPrint('[KioskSecurityService] Unauthorized app detected: $exeName (pid=$targetPid). Evaluating privilege and reclaiming focus...');
 
-    // 2. Seize foreground focus back to ARA using native Win32 (AttachThreadInput + SetWindowPos)
-    try {
-      _kioskHookChannel.invokeMethod('forceForeground');
-    } catch (e) {
-      debugPrint('[KioskSecurityService] Error invoking native forceForeground: $e');
-    }
+      bool elevated = false;
+      bool foregroundAcquired = false;
 
-    // 3. Fallback windowManager focus
-    windowManager.focus();
+      // 1. Delegate to native Win32 runner which checks Token Integrity Level (UIPI) BEFORE
+      //    calling ShowWindowAsync / PostMessage / AttachThreadInput so elevated admin windows
+      //    (e.g. Server Manager, MMC) never cause a 200ms flicker/focus-fighting loop.
+      try {
+        final raw = await _kioskHookChannel.invokeMethod<dynamic>(
+          'blockUnauthorizedWindow',
+          {'hwnd': hwnd.address, 'pid': targetPid},
+        );
+        if (raw is Map) {
+          elevated = raw['elevated'] == true;
+          foregroundAcquired = raw['foregroundAcquired'] == true;
+        }
+      } catch (e) {
+        debugPrint('[KioskSecurityService] Native blockUnauthorizedWindow failed ($e); falling back to async minimize.');
+        try {
+          PostMessage(hwnd, WM_SYSCOMMAND, const WPARAM(SC_MINIMIZE), const LPARAM(0));
+          // IMPORTANT: Always use ShowWindowAsync (non-blocking) for cross-process HWNDs so
+          // a frozen/hung external window can never hang ARA Assessment.
+          ShowWindowAsync(hwnd, SW_MINIMIZE);
+        } catch (_) {}
+      }
 
-    // 4. Trigger UI warning alert with deduplicated auto-clear timer
-    _showSecurityAlert(alertMessage, duration: const Duration(seconds: 3));
-
-    // 5. Emit violation with per-process cooldown so the 200ms watchdog doesn't spam
-    final throttleKey = 'unauthorized_app:${exeName.toLowerCase()}';
-    final now = DateTime.now();
-    final lastBlock = _lastViolationEmitTimes[throttleKey];
-    if (lastBlock == null || now.difference(lastBlock) >= const Duration(seconds: 10)) {
-      _lastViolationEmitTimes[throttleKey] = now;
-      violationCount++;
-      _emitViolation(
-        'unauthorized_app',
-        'Membuka Aplikasi Terlarang ($exeName)',
-        '$alertMessage (Proses: $exeName, Pelanggaran ke-$violationCount)',
-        cooldown: const Duration(seconds: 5),
+      recordTakeoverOutcome(
+        hwndAddress: hwnd.address,
+        pid: targetPid,
+        elevated: elevated,
+        foregroundAcquired: foregroundAcquired,
       );
+
+      if (elevated) {
+        final uipiMsg =
+            'PERINGATAN: Aplikasi administrator/terproteksi ($exeName) terdeteksi di depan layar. '
+            'Tutup atau minimize jendela tersebut untuk melanjutkan ujian.';
+        // Keep a persistent privacy curtain (hiding WebView2 HWND) while elevated window is open!
+        elevatedWindowBlockingNotifier.value = uipiMsg;
+        _showSecurityAlert(uipiMsg, duration: const Duration(seconds: 10));
+
+        if (claimUncontrollableWindowViolation(hwndAddress: hwnd.address, pid: targetPid)) {
+          violationCount++;
+          _emitViolation(
+            'unauthorized_app',
+            'Membuka Aplikasi Terlarang ($exeName)',
+            '$uipiMsg (Proses: $exeName, Pelanggaran ke-$violationCount)',
+            cooldown: const Duration(seconds: 5),
+          );
+        }
+        return;
+      }
+
+      // 2. Trigger UI warning alert with deduplicated auto-clear timer
+      _showSecurityAlert(alertMessage, duration: const Duration(seconds: 3));
+
+      // 3. Emit violation with per-process cooldown so the 200ms watchdog doesn't spam
+      final throttleKey = 'unauthorized_app:${exeName.toLowerCase()}';
+      final now = DateTime.now();
+      final lastBlock = _lastViolationEmitTimes[throttleKey];
+      if (lastBlock == null || now.difference(lastBlock) >= const Duration(seconds: 10)) {
+        _lastViolationEmitTimes[throttleKey] = now;
+        violationCount++;
+        _emitViolation(
+          'unauthorized_app',
+          'Membuka Aplikasi Terlarang ($exeName)',
+          '$alertMessage (Proses: $exeName, Pelanggaran ke-$violationCount)',
+          cooldown: const Duration(seconds: 5),
+        );
+      }
+    } finally {
+      _isBlockInFlight = false;
     }
   }
 

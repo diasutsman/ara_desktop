@@ -2,96 +2,30 @@
 
 #include <windows.h>
 #include <shellapi.h>
-#include <dwmapi.h>
-#include <uxtheme.h>
-#include <vsstyle.h>
 
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 
 #include <algorithm>
-#include <memory>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
 
 namespace {
 
-// Undocumented Windows MenuBar Drawing (UAH - User32 Aero Hook)
-#ifndef WM_UAHDRAWMENU
-#define WM_UAHDESTROYWINDOW    0x0090
-#define WM_UAHDRAWMENU         0x0091
-#define WM_UAHDRAWMENUITEM     0x0092
-#define WM_UAHINITMENU         0x0093
-#define WM_UAHMEASUREMENUITEM  0x0094
-#define WM_UAHNCPAINTMENUPOPUP 0x0095
-
-typedef union tagUAHMENUITEMMETRICS {
-  struct {
-    DWORD cx;
-    DWORD cy;
-  } rgsizeBar[2];
-  struct {
-    DWORD cx;
-    DWORD cy;
-  } rgsizePopup[4];
-} UAHMENUITEMMETRICS;
-
-typedef struct tagUAHMENUPOPUPMETRICS {
-  DWORD rgcx[4];
-  DWORD fUpdateMaxWidths : 2;
-} UAHMENUPOPUPMETRICS;
-
-typedef struct tagUAHMENU {
-  HMENU hmenu;
-  HDC hdc;
-  DWORD dwFlags;
-} UAHMENU;
-
-typedef struct tagUAHMENUITEM {
-  int iPosition;
-  UAHMENUITEMMETRICS umim;
-  UAHMENUPOPUPMETRICS umpm;
-} UAHMENUITEM;
-
-typedef struct UAHDRAWMENUITEM {
-  DRAWITEMSTRUCT dis;
-  UAHMENU um;
-  UAHMENUITEM umi;
-} UAHDRAWMENUITEM;
-
-typedef struct tagUAHMEASUREMENUITEM {
-  MEASUREITEMSTRUCT mis;
-  UAHMENU um;
-  UAHMENUITEM umi;
-} UAHMEASUREMENUITEM;
-#ifndef MENU_BARITEM
-#define MENU_BARITEM 8
-#endif
-#ifndef MBI_NORMAL
-#define MBI_NORMAL 1
-#define MBI_HOT 2
-#define MBI_PUSHED 3
-#define MBI_DISABLED 4
-#endif
-#endif
-
 // The window titlebar color sampled from Windows 10/11 dark titlebar (#2B2B2B)
 constexpr COLORREF kWindowBarColor = RGB(43, 43, 43);
-constexpr COLORREF kItemHoverColor = RGB(65, 65, 65);
-constexpr COLORREF kItemHoverBorder = RGB(80, 80, 80);
-constexpr COLORREF kItemPressedColor = RGB(80, 80, 80);
-constexpr COLORREF kItemPressedBorder = RGB(95, 95, 95);
-constexpr COLORREF kTextColor = RGB(245, 245, 245);
-constexpr COLORREF kDisabledTextColor = RGB(130, 130, 130);
-
-static HTHEME s_menuTheme = nullptr;
 
 enum PreferredAppMode {
   Default,
@@ -104,6 +38,42 @@ enum PreferredAppMode {
 using fnSetPreferredAppMode = PreferredAppMode (WINAPI *)(PreferredAppMode appMode);
 using fnAllowDarkModeForWindow = BOOL (WINAPI *)(HWND hWnd, BOOL allow);
 using fnFlushMenuThemes = void (WINAPI *)();
+using fnDwmSetWindowAttribute = HRESULT (WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+
+struct UxThemeProcs {
+  fnSetPreferredAppMode setPreferredAppMode = nullptr;
+  fnAllowDarkModeForWindow allowDarkModeForWindow = nullptr;
+  fnFlushMenuThemes flushMenuThemes = nullptr;
+};
+
+const UxThemeProcs& GetUxThemeProcs() {
+  static UxThemeProcs procs = []() {
+    UxThemeProcs p;
+    HMODULE hUxtheme = ::LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hUxtheme != nullptr) {
+      p.setPreferredAppMode = reinterpret_cast<fnSetPreferredAppMode>(
+          ::GetProcAddress(hUxtheme, MAKEINTRESOURCEA(135)));
+      p.allowDarkModeForWindow = reinterpret_cast<fnAllowDarkModeForWindow>(
+          ::GetProcAddress(hUxtheme, MAKEINTRESOURCEA(133)));
+      p.flushMenuThemes = reinterpret_cast<fnFlushMenuThemes>(
+          ::GetProcAddress(hUxtheme, MAKEINTRESOURCEA(136)));
+    }
+    return p;
+  }();
+  return procs;
+}
+
+void SafeDwmSetWindowAttribute(HWND hwnd, DWORD attr, LPCVOID data, DWORD size) {
+  static fnDwmSetWindowAttribute pfn = []() -> fnDwmSetWindowAttribute {
+    HMODULE hDwm = ::LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hDwm) return nullptr;
+    return reinterpret_cast<fnDwmSetWindowAttribute>(
+        ::GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+  }();
+  if (pfn != nullptr) {
+    pfn(hwnd, attr, data, size);
+  }
+}
 
 void InitializeWindowDarkMode(HWND hwnd) {
   if (hwnd == nullptr || !::IsWindow(hwnd)) return;
@@ -112,91 +82,70 @@ void InitializeWindowDarkMode(HWND hwnd) {
   if (s_isInitializingTheme) return;
   s_isInitializingTheme = true;
 
-  // 1. DWM Immersive Dark Mode for window title bar (attribute 20)
+  // 1. DWM Immersive Dark Mode for window title bar (attribute 20) via System32 dwmapi.dll
   BOOL darkMode = TRUE;
-  ::DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
+  SafeDwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
 
   // 2. Set title bar caption color and text color explicitly for Windows 11 (build 22000+)
   COLORREF captionColor = kWindowBarColor;
-  ::DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionColor, sizeof(captionColor));
+  SafeDwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionColor, sizeof(captionColor));
   COLORREF textColor = RGB(255, 255, 255);
-  ::DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &textColor, sizeof(textColor));
+  SafeDwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &textColor, sizeof(textColor));
 
-  // 3. UxTheme dark mode for menus (turns popup menus into sleek dark mode)
-  HMODULE hUxtheme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  if (hUxtheme != nullptr) {
-    auto pfnSetPreferredAppMode = reinterpret_cast<fnSetPreferredAppMode>(
-        GetProcAddress(hUxtheme, MAKEINTRESOURCEA(135)));
-    if (pfnSetPreferredAppMode != nullptr) {
-      pfnSetPreferredAppMode(ForceDark);
-    } else {
-      using fnAllowDarkModeForApp = BOOL (WINAPI *)(BOOL allow);
-      auto pfnAllowDarkModeForApp = reinterpret_cast<fnAllowDarkModeForApp>(
-          GetProcAddress(hUxtheme, MAKEINTRESOURCEA(135)));
-      if (pfnAllowDarkModeForApp != nullptr) {
-        pfnAllowDarkModeForApp(TRUE);
-      }
-    }
-
-    auto pfnAllowDarkModeForWindow = reinterpret_cast<fnAllowDarkModeForWindow>(
-        GetProcAddress(hUxtheme, MAKEINTRESOURCEA(133)));
-    if (pfnAllowDarkModeForWindow != nullptr) {
-      pfnAllowDarkModeForWindow(hwnd, TRUE);
-    }
-
-    auto pfnFlushMenuThemes = reinterpret_cast<fnFlushMenuThemes>(
-        GetProcAddress(hUxtheme, MAKEINTRESOURCEA(136)));
-    if (pfnFlushMenuThemes != nullptr) {
-      pfnFlushMenuThemes();
-    }
-
-    // NOTE: DO NOT call SetWindowTheme(hwnd, L"DarkMode_Explorer", nullptr) on a window
-    // with a native HMENU! DarkMode_Explorer suppresses/hides classic Win32 menu bars!
+  // 3. Cached UxTheme dark mode for popup menus (zero LoadLibraryExW refcount leak across mode switches)
+  const auto& ux = GetUxThemeProcs();
+  if (ux.setPreferredAppMode != nullptr) {
+    ux.setPreferredAppMode(ForceDark);
+  }
+  if (ux.allowDarkModeForWindow != nullptr) {
+    ux.allowDarkModeForWindow(hwnd, TRUE);
+  }
+  if (ux.flushMenuThemes != nullptr) {
+    ux.flushMenuThemes();
   }
 
   s_isInitializingTheme = false;
 }
 
-void UAHDrawMenuNCBottomLine(HWND hwnd) {
-  RECT rcWindow = { 0 };
-  if (!GetWindowRect(hwnd, &rcWindow)) return;
-
-  RECT rcClient = { 0 };
-  GetClientRect(hwnd, &rcClient);
-  MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&rcClient), 2);
-
-  OffsetRect(&rcClient, -rcWindow.left, -rcWindow.top);
-
-  RECT rcLine = rcClient;
-  rcLine.left = 0;
-  rcLine.right = rcWindow.right - rcWindow.left;
-  rcLine.bottom = rcLine.top;
-  rcLine.top--;
-
-  if (rcLine.bottom > rcLine.top && rcLine.top >= 0) {
-    HDC hdc = GetWindowDC(hwnd);
-    if (hdc != nullptr) {
-      static HBRUSH s_barBrush = CreateSolidBrush(kWindowBarColor);
-      FillRect(hdc, &rcLine, s_barBrush);
-      ReleaseDC(hwnd, hdc);
-    }
-  }
-}
-
 HHOOK g_keyboardHook = nullptr;
 HWND g_mainWindowHandle = nullptr;
-bool g_isAltTabBlocked = false;
+bool g_isKioskHookActive = false;
+bool g_allowAltTabInHook = false;
 bool g_isWindowControlsLocked = false;
+std::atomic<bool> g_kioskChannelAlive{false};
+std::atomic<bool> g_cameraCheckInFlight{false};
+uint64_t g_nextAsyncRequestId = 1;
+std::unordered_map<uint64_t, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>
+    g_pendingCameraResults;
+std::unordered_map<uint64_t, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>
+    g_pendingShellOpenResults;
 std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> g_kioskChannel;
 
-// Low-level keyboard hook callback to intercept system shortcuts
+// Plain data-only payloads posted from background workers to the Win32 UI thread.
+// NEVER hold flutter::MethodResult on a worker thread (prevents UAF on exit).
+struct CameraAccessOutcome {
+  uint64_t requestId = 0;
+  flutter::EncodableMap statusMap;
+};
+
+struct ShellOpenOutcome {
+  uint64_t requestId = 0;
+  bool ok = false;
+};
+
+// Low-level keyboard hook callback to intercept system escape shortcuts.
+// IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+// In unified exam mode (g_allowAltTabInHook == true), Alt+Tab stays permitted so participants
+// can switch cleanly between ARA Assessment and Microsoft Word/PowerPoint, while Win keys
+// (Win+D, Win+Tab Virtual Desktops, Win+Shift+S Snipping Tool, Win+R, Win+E), Ctrl+Esc,
+// Alt+Esc, Alt+F4, and PrintScreen are blocked natively.
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-  if (nCode == HC_ACTION && g_isAltTabBlocked) {
+  if (nCode == HC_ACTION && g_isKioskHookActive) {
     KBDLLHOOKSTRUCT* pKey = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
     bool isAltDown = (pKey->flags & LLKHF_ALTDOWN) != 0;
 
-    // 1. Block Alt + Tab (Task Switcher)
-    if (pKey->vkCode == VK_TAB && isAltDown) {
+    // 1. Block Alt + Tab (Task Switcher) only in strict mode (not when allowAltTab is enabled)
+    if (!g_allowAltTabInHook && pKey->vkCode == VK_TAB && isAltDown) {
       return 1;
     }
 
@@ -205,7 +154,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       return 1;
     }
 
-    // 3. Block Windows Key (Left Win and Right Win - Start Menu & shortcuts)
+    // 3. Block Windows Key (Left Win and Right Win - Start Menu, Win+D, Win+Tab, Win+Shift+S, Win+R, Win+E)
     if (pKey->vkCode == VK_LWIN || pKey->vkCode == VK_RWIN) {
       return 1;
     }
@@ -218,8 +167,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       }
     }
 
-    // 5. Block Alt + F4 (Close Window during strict exam)
+    // 5. Block Alt + F4 (Close Window during exam)
     if (pKey->vkCode == VK_F4 && isAltDown) {
+      return 1;
+    }
+
+    // 6. Block PrintScreen (Screen Capture)
+    if (pKey->vkCode == VK_SNAPSHOT) {
       return 1;
     }
   }
@@ -229,8 +183,9 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
 }  // namespace
 
-void SetKioskHookEnabled(bool enabled) {
-  g_isAltTabBlocked = enabled;
+void SetKioskHookEnabled(bool enabled, bool allowAltTab) {
+  g_isKioskHookActive = enabled;
+  g_allowAltTabInHook = allowAltTab;
 
   if (enabled) {
     if (g_keyboardHook == nullptr) {
@@ -239,20 +194,27 @@ void SetKioskHookEnabled(bool enabled) {
           LowLevelKeyboardProc,
           GetModuleHandle(nullptr),
           0);
-      std::cout << "[KioskHook] Win32 WH_KEYBOARD_LL hook installed. System shortcuts locked." << std::endl;
+#ifndef NDEBUG
+      std::cout << "[KioskHook] Win32 WH_KEYBOARD_LL hook installed (allowAltTab="
+                << (allowAltTab ? "true" : "false") << ")." << std::endl;
+#endif
     }
   } else {
     if (g_keyboardHook != nullptr) {
       UnhookWindowsHookEx(g_keyboardHook);
       g_keyboardHook = nullptr;
+#ifndef NDEBUG
       std::cout << "[KioskHook] Win32 WH_KEYBOARD_LL hook removed. System shortcuts unlocked." << std::endl;
+#endif
     }
   }
 }
 
 void SetWindowControlsLocked(bool locked) {
   g_isWindowControlsLocked = locked;
+#ifndef NDEBUG
   std::cout << "[KioskHook] Win32 Window Controls Lock set to: " << (locked ? "LOCKED" : "UNLOCKED") << std::endl;
+#endif
 
   if (g_mainWindowHandle != nullptr && ::IsWindow(g_mainWindowHandle)) {
     LONG_PTR style = ::GetWindowLongPtr(g_mainWindowHandle, GWL_STYLE);
@@ -299,170 +261,11 @@ void AttachNativeMenuBar(HWND hwnd) {
 }
 
 bool HandleNativeMenuBarMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result) {
-  if (hwnd == nullptr || ::GetMenu(hwnd) == nullptr) {
-    return false;
+  // Menu bar is rendered via Flutter top bar (HMENU is always nullptr); only refresh dark theme on WM_THEMECHANGED.
+  if (message == WM_THEMECHANGED && hwnd != nullptr) {
+    InitializeWindowDarkMode(hwnd);
   }
-
-  switch (message) {
-    case WM_UAHDRAWMENU: {
-      UAHMENU* pUDM = reinterpret_cast<UAHMENU*>(lparam);
-      if (pUDM != nullptr && pUDM->hdc != nullptr) {
-        RECT rcWindow = { 0 };
-        GetWindowRect(hwnd, &rcWindow);
-
-        MENUBARINFO mbi = { sizeof(mbi) };
-        RECT rc = { 0 };
-        if (GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi) && mbi.rcBar.bottom > mbi.rcBar.top) {
-          rc = mbi.rcBar;
-          OffsetRect(&rc, -rcWindow.left, -rcWindow.top);
-        } else {
-          RECT rcClient = { 0 };
-          GetClientRect(hwnd, &rcClient);
-          POINT ptClientTopLeft = { rcClient.left, rcClient.top };
-          ClientToScreen(hwnd, &ptClientTopLeft);
-          rc.top = ptClientTopLeft.y - rcWindow.top - GetSystemMetrics(SM_CYMENU);
-          rc.bottom = ptClientTopLeft.y - rcWindow.top;
-        }
-
-        // Bentangkan rc ke seluruh lebar jendela agar tidak ada strip putih default Windows
-        rc.left = 0;
-        rc.right = rcWindow.right - rcWindow.left;
-
-        static HBRUSH s_barBrush = CreateSolidBrush(kWindowBarColor);
-        FillRect(pUDM->hdc, &rc, s_barBrush);
-      }
-      *result = 0;
-      return true;
-    }
-
-    case WM_UAHDRAWMENUITEM: {
-      UAHDRAWMENUITEM* pUDMI = reinterpret_cast<UAHDRAWMENUITEM*>(lparam);
-      if (pUDMI != nullptr) {
-        static HBRUSH s_itemBg = CreateSolidBrush(kWindowBarColor);
-        static HBRUSH s_itemHot = CreateSolidBrush(kItemHoverColor);
-        static HBRUSH s_itemSelected = CreateSolidBrush(kItemPressedColor);
-        static HBRUSH s_borderHot = CreateSolidBrush(kItemHoverBorder);
-        static HBRUSH s_borderSelected = CreateSolidBrush(kItemPressedBorder);
-
-        HBRUSH hbrBg = s_itemBg;
-        HBRUSH hbrBorder = s_itemBg;
-        COLORREF textColor = kTextColor;
-
-        if (pUDMI->dis.itemState & ODS_SELECTED) {
-          hbrBg = s_itemSelected;
-          hbrBorder = s_borderSelected;
-          textColor = RGB(255, 255, 255);
-        } else if (pUDMI->dis.itemState & ODS_HOTLIGHT) {
-          hbrBg = s_itemHot;
-          hbrBorder = s_borderHot;
-          textColor = RGB(255, 255, 255);
-        } else if ((pUDMI->dis.itemState & ODS_GRAYED) || (pUDMI->dis.itemState & ODS_DISABLED)) {
-          textColor = kDisabledTextColor;
-        }
-
-        // Draw background to both dis.hDC and um.hdc
-        if (pUDMI->dis.hDC != nullptr) {
-          FillRect(pUDMI->dis.hDC, &pUDMI->dis.rcItem, hbrBg);
-          if ((pUDMI->dis.itemState & ODS_HOTLIGHT) || (pUDMI->dis.itemState & ODS_SELECTED)) {
-            FrameRect(pUDMI->dis.hDC, &pUDMI->dis.rcItem, hbrBorder);
-          }
-        }
-        if (pUDMI->um.hdc != nullptr && pUDMI->um.hdc != pUDMI->dis.hDC) {
-          FillRect(pUDMI->um.hdc, &pUDMI->dis.rcItem, hbrBg);
-          if ((pUDMI->dis.itemState & ODS_HOTLIGHT) || (pUDMI->dis.itemState & ODS_SELECTED)) {
-            FrameRect(pUDMI->um.hdc, &pUDMI->dis.rcItem, hbrBorder);
-          }
-        }
-
-        // Retrieve menu item string
-        wchar_t menuString[256] = { 0 };
-        HMENU hMenu = (pUDMI->um.hmenu != nullptr) ? pUDMI->um.hmenu : ::GetMenu(hwnd);
-        int len = 0;
-        if (hMenu != nullptr) {
-          len = ::GetMenuStringW(hMenu, pUDMI->umi.iPosition, menuString, 255, MF_BYPOSITION);
-          if (len <= 0) {
-            MENUITEMINFO mii = { sizeof(mii) };
-            mii.fMask = MIIM_STRING;
-            mii.dwTypeData = menuString;
-            mii.cch = 255;
-            if (GetMenuItemInfoW(hMenu, pUDMI->umi.iPosition, TRUE, &mii) && mii.cch > 0) {
-              len = static_cast<int>(mii.cch);
-            }
-          }
-        }
-
-        if (len <= 0) {
-          if (pUDMI->umi.iPosition == 0) wcscpy_s(menuString, L" Word ");
-          else if (pUDMI->umi.iPosition == 1) wcscpy_s(menuString, L" Excel ");
-          else if (pUDMI->umi.iPosition == 2) wcscpy_s(menuString, L" PowerPoint ");
-          else if (pUDMI->umi.iPosition == 3) wcscpy_s(menuString, L" Refresh ");
-          else wcscpy_s(menuString, L" Item ");
-          len = static_cast<int>(wcslen(menuString));
-        }
-
-        DWORD dwFlags = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-
-        NONCLIENTMETRICSW ncm = { sizeof(NONCLIENTMETRICSW) };
-        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), &ncm, 0);
-        ncm.lfMenuFont.lfWeight = FW_SEMIBOLD;
-        HFONT hFont = CreateFontIndirectW(&ncm.lfMenuFont);
-
-        auto drawTextToDc = [&](HDC dc) {
-          if (dc == nullptr) return;
-          HFONT oldFont = static_cast<HFONT>(SelectObject(dc, hFont));
-          int oldBkMode = SetBkMode(dc, TRANSPARENT);
-          COLORREF oldTextColor = SetTextColor(dc, textColor);
-
-          DrawTextW(dc, menuString, len, &pUDMI->dis.rcItem, dwFlags);
-
-          SetTextColor(dc, oldTextColor);
-          SetBkMode(dc, oldBkMode);
-          SelectObject(dc, oldFont);
-        };
-
-        if (pUDMI->dis.hDC != nullptr) {
-          drawTextToDc(pUDMI->dis.hDC);
-        }
-        if (pUDMI->um.hdc != nullptr && pUDMI->um.hdc != pUDMI->dis.hDC) {
-          drawTextToDc(pUDMI->um.hdc);
-        }
-
-        DeleteObject(hFont);
-      }
-      *result = 0;
-      return true;
-    }
-
-    case WM_UAHMEASUREMENUITEM: {
-      *result = DefWindowProc(hwnd, message, wparam, lparam);
-      return true;
-    }
-
-    case WM_NCPAINT:
-    case WM_NCACTIVATE: {
-      *result = DefWindowProc(hwnd, message, wparam, lparam);
-      UAHDrawMenuNCBottomLine(hwnd);
-      return true;
-    }
-
-    case WM_THEMECHANGED: {
-      static bool s_inThemeChanged = false;
-      if (!s_inThemeChanged) {
-        s_inThemeChanged = true;
-        if (s_menuTheme != nullptr) {
-          CloseThemeData(s_menuTheme);
-          s_menuTheme = nullptr;
-        }
-        InitializeWindowDarkMode(hwnd);
-        DrawMenuBar(hwnd);
-        s_inThemeChanged = false;
-      }
-      return false;
-    }
-
-    default:
-      return false;
-  }
+  return false;
 }
 
 void NotifyOfficeAppLaunched(const std::string& appName) {
@@ -479,12 +282,57 @@ void NotifyRefreshRequested() {
   }
 }
 
-void CleanupKioskHook() {
-  if (s_menuTheme != nullptr) {
-    CloseThemeData(s_menuTheme);
-    s_menuTheme = nullptr;
+void NotifySupervisorShortcutRequested() {
+  if (g_kioskChannel != nullptr) {
+    g_kioskChannel->InvokeMethod("onSupervisorShortcut", nullptr);
   }
-  SetKioskHookEnabled(false);
+}
+
+bool HandleKioskAppMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, LRESULT* result) {
+  if (message == WM_APP_CAMERA_ACCESS_RESULT) {
+    auto* outcome = reinterpret_cast<CameraAccessOutcome*>(lparam);
+    if (outcome != nullptr) {
+      auto it = g_pendingCameraResults.find(outcome->requestId);
+      if (it != g_pendingCameraResults.end()) {
+        if (g_kioskChannelAlive.load() && it->second) {
+          it->second->Success(flutter::EncodableValue(outcome->statusMap));
+        }
+        g_pendingCameraResults.erase(it);
+      }
+      delete outcome;
+    }
+    *result = 0;
+    return true;
+  }
+  if (message == WM_APP_SHELL_OPEN_RESULT) {
+    auto* outcome = reinterpret_cast<ShellOpenOutcome*>(lparam);
+    if (outcome != nullptr) {
+      auto it = g_pendingShellOpenResults.find(outcome->requestId);
+      if (it != g_pendingShellOpenResults.end()) {
+        if (g_kioskChannelAlive.load() && it->second) {
+          it->second->Success(flutter::EncodableValue(outcome->ok));
+        }
+        g_pendingShellOpenResults.erase(it);
+      }
+      delete outcome;
+    }
+    *result = 0;
+    return true;
+  }
+  if (message == WM_APP_SUPERVISOR_SHORTCUT) {
+    NotifySupervisorShortcutRequested();
+    *result = 0;
+    return true;
+  }
+  return false;
+}
+
+void CleanupKioskHook() {
+  g_kioskChannelAlive.store(false);
+  // Destroy all pending MethodResults synchronously on the UI thread BEFORE FlutterEngine teardown.
+  g_pendingCameraResults.clear();
+  g_pendingShellOpenResults.clear();
+  SetKioskHookEnabled(false, false);
   SetWindowControlsLocked(false);
   g_kioskChannel = nullptr;
 }
@@ -493,44 +341,140 @@ bool IsWindowControlsLocked() {
   return g_isWindowControlsLocked;
 }
 
-void ForceWindowToForeground(HWND hwnd) {
+namespace {
+
+bool TryGetProcessIntegrityRid(HANDLE hProcess, DWORD* outRid, DWORD* outLastError = nullptr) {
+  if (outLastError != nullptr) *outLastError = ERROR_SUCCESS;
+  if (hProcess == nullptr || outRid == nullptr) {
+    return false;
+  }
+  HANDLE hToken = nullptr;
+  if (!::OpenProcessToken(hProcess, TOKEN_QUERY, &hToken) || hToken == nullptr) {
+    if (outLastError != nullptr) *outLastError = ::GetLastError();
+    return false;
+  }
+  DWORD len = 0;
+  ::GetTokenInformation(hToken, TokenIntegrityLevel, nullptr, 0, &len);
+  if (len == 0) {
+    if (outLastError != nullptr) *outLastError = ::GetLastError();
+    ::CloseHandle(hToken);
+    return false;
+  }
+  std::vector<BYTE> buffer(len);
+  bool ok = false;
+  if (::GetTokenInformation(hToken, TokenIntegrityLevel, buffer.data(), len, &len)) {
+    auto* til = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer.data());
+    if (til && til->Label.Sid && ::IsValidSid(til->Label.Sid)) {
+      PUCHAR countPtr = ::GetSidSubAuthorityCount(til->Label.Sid);
+      if (countPtr && *countPtr > 0) {
+        *outRid = *::GetSidSubAuthority(til->Label.Sid, static_cast<DWORD>(*countPtr - 1));
+        ok = true;
+      }
+    }
+  } else if (outLastError != nullptr) {
+    *outLastError = ::GetLastError();
+  }
+  ::CloseHandle(hToken);
+  return ok;
+}
+
+DWORD GetOwnIntegrityRid() {
+  static DWORD cachedRid = []() -> DWORD {
+    DWORD rid = SECURITY_MANDATORY_MEDIUM_RID;
+    TryGetProcessIntegrityRid(::GetCurrentProcess(), &rid);
+    return rid;
+  }();
+  return cachedRid;
+}
+
+// IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+// Detects whether a target process runs at a higher integrity level (e.g. elevated Server Manager,
+// MMC, Admin Task Manager, UAC) so the watchdog NEVER enters a futile 200ms UIPI fight loop
+// sending dropped WM_SYSCOMMAND/ShowWindow/AttachThreadInput calls to elevated windows.
+bool IsProcessHigherIntegrityThanSelf(DWORD targetPid) {
+  if (targetPid == 0 || targetPid == ::GetCurrentProcessId()) {
+    return false;
+  }
+  HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
+  if (hProc == nullptr) {
+    return ::GetLastError() == ERROR_ACCESS_DENIED;
+  }
+  DWORD targetRid = 0;
+  DWORD tokenErr = ERROR_SUCCESS;
+  bool gotRid = TryGetProcessIntegrityRid(hProc, &targetRid, &tokenErr);
+  ::CloseHandle(hProc);
+  if (!gotRid) {
+    return tokenErr == ERROR_ACCESS_DENIED;
+  }
+  return targetRid > GetOwnIntegrityRid();
+}
+
+}  // namespace
+
+bool ForceWindowToForeground(HWND hwnd) {
   if (hwnd == nullptr) {
     hwnd = g_mainWindowHandle;
   }
-  if (hwnd == nullptr || !::IsWindow(hwnd)) return;
+  if (hwnd == nullptr || !::IsWindow(hwnd)) return false;
 
   HWND hForegroundWnd = ::GetForegroundWindow();
-  if (hForegroundWnd == hwnd) return;
+  if (hForegroundWnd == hwnd) return true;
 
-  DWORD dwCurID = ::GetCurrentThreadId();
-  DWORD dwTargetID = hForegroundWnd ? ::GetWindowThreadProcessId(hForegroundWnd, nullptr) : 0;
+  DWORD fgPid = 0;
+  DWORD dwTargetID = hForegroundWnd ? ::GetWindowThreadProcessId(hForegroundWnd, &fgPid) : 0;
 
-  // 1. Attach input queues to bypass Windows ASFW Foreground Lockout
-  if (dwTargetID != 0 && dwCurID != dwTargetID) {
-    ::AttachThreadInput(dwCurID, dwTargetID, TRUE);
+  // UIPI prevents a standard process from attaching to or stealing foreground from an
+  // elevated/admin process. Abort immediately instead of flickering HWND_TOPMOST/NOTOPMOST.
+  if (fgPid != 0 && IsProcessHigherIntegrityThanSelf(fgPid)) {
+    return false;
   }
 
-  // 2. Bring window to topmost briefly then back to normal to pierce Z-order
-  ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-  ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  // Never AttachThreadInput to a hung/frozen foreground window (would stall ARA's UI thread).
+  const bool fgIsHung = (hForegroundWnd != nullptr && ::IsHungAppWindow(hForegroundWnd));
 
-  // 3. Show, activate, and focus window
+  DWORD dwCurID = ::GetCurrentThreadId();
+  BOOL attached = FALSE;
+  if (!fgIsHung && dwTargetID != 0 && dwCurID != dwTargetID) {
+    attached = ::AttachThreadInput(dwCurID, dwTargetID, TRUE);
+  }
+
   ::ShowWindow(hwnd, SW_SHOW);
   ::BringWindowToTop(hwnd);
   ::SetForegroundWindow(hwnd);
   ::SetActiveWindow(hwnd);
   ::SetFocus(hwnd);
 
-  // 4. Detach thread input
-  if (dwTargetID != 0 && dwCurID != dwTargetID) {
+  if (::GetForegroundWindow() != hwnd) {
+    ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    ::SetForegroundWindow(hwnd);
+  }
+
+  if (attached) {
     ::AttachThreadInput(dwCurID, dwTargetID, FALSE);
   }
-  std::cout << "[KioskHook] ForceWindowToForeground executed successfully for HWND: " << hwnd << std::endl;
+  return ::GetForegroundWindow() == hwnd;
 }
 
 namespace {
 
 bool WriteRegAllowString(HKEY root, const std::wstring& subKey) {
+  // Fast read-before-write check avoids unnecessary HKCU registry hive writes on every launch.
+  HKEY hReadKey = nullptr;
+  if (::RegOpenKeyExW(root, subKey.c_str(), 0, KEY_READ, &hReadKey) == ERROR_SUCCESS && hReadKey != nullptr) {
+    wchar_t existing[32] = {0};
+    DWORD existingBytes = sizeof(existing);
+    DWORD type = 0;
+    bool alreadyAllow =
+        (::RegQueryValueExW(hReadKey, L"Value", nullptr, &type,
+                            reinterpret_cast<LPBYTE>(existing), &existingBytes) == ERROR_SUCCESS &&
+         type == REG_SZ && _wcsicmp(existing, L"Allow") == 0);
+    ::RegCloseKey(hReadKey);
+    if (alreadyAllow) {
+      return true;
+    }
+  }
+
   HKEY hKey = nullptr;
   DWORD disposition = 0;
   LONG res = ::RegCreateKeyExW(
@@ -558,7 +502,14 @@ bool WriteRegAllowString(HKEY root, const std::wstring& subKey) {
   return setRes == ERROR_SUCCESS;
 }
 
-int ForceAllowAllNonPackagedSubkeys(const std::wstring& nonPackagedKeyPath) {
+bool IsAraOrWebViewSubkey(const std::wstring& subkeyName) {
+  std::wstring lower = subkeyName;
+  std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+  return lower.find(L"ara_desktop") != std::wstring::npos ||
+         lower.find(L"msedgewebview2") != std::wstring::npos;
+}
+
+int ForceAllowAraNonPackagedSubkeys(const std::wstring& nonPackagedKeyPath) {
   int updated = 0;
   HKEY hKey = nullptr;
   if (::RegOpenKeyExW(HKEY_CURRENT_USER, nonPackagedKeyPath.c_str(), 0, KEY_READ | KEY_WRITE, &hKey) != ERROR_SUCCESS || hKey == nullptr) {
@@ -575,7 +526,10 @@ int ForceAllowAllNonPackagedSubkeys(const std::wstring& nonPackagedKeyPath) {
       break;
     }
     if (enumRes == ERROR_SUCCESS && nameLen > 0) {
-      childNames.emplace_back(subKeyName, nameLen);
+      std::wstring name(subKeyName, nameLen);
+      if (IsAraOrWebViewSubkey(name)) {
+        childNames.emplace_back(std::move(name));
+      }
     }
     ++index;
   }
@@ -589,32 +543,35 @@ int ForceAllowAllNonPackagedSubkeys(const std::wstring& nonPackagedKeyPath) {
   return updated;
 }
 
-bool IsMachineWideCameraBlocked() {
-  // 1. Check HKLM ConsentStore\webcam -> Value == "Deny"
+bool IsConsentStoreKeyDenied(HKEY root, const wchar_t* subKey) {
   HKEY hKey = nullptr;
-  if (::RegOpenKeyExW(
-          HKEY_LOCAL_MACHINE,
-          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam",
-          0,
-          KEY_READ,
-          &hKey) == ERROR_SUCCESS && hKey != nullptr) {
+  if (::RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) == ERROR_SUCCESS && hKey != nullptr) {
     wchar_t buf[64] = {0};
     DWORD bufBytes = sizeof(buf);
     DWORD type = 0;
     if (::RegQueryValueExW(hKey, L"Value", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &bufBytes) == ERROR_SUCCESS &&
-        type == REG_SZ) {
-      if (_wcsicmp(buf, L"Deny") == 0) {
-        ::RegCloseKey(hKey);
-        return true;
-      }
+        type == REG_SZ && _wcsicmp(buf, L"Deny") == 0) {
+      ::RegCloseKey(hKey);
+      return true;
     }
     ::RegCloseKey(hKey);
   }
+  return false;
+}
 
-  // 2. Check Group Policy LetAppsAccessCamera == 2 (Force Deny)
+bool IsCameraBlockedByConsentStore() {
+  return IsConsentStoreKeyDenied(
+             HKEY_LOCAL_MACHINE,
+             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam") ||
+         IsConsentStoreKeyDenied(
+             HKEY_LOCAL_MACHINE,
+             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam\\NonPackaged");
+}
+
+bool IsPolicyKeyCameraDenied(HKEY root) {
   HKEY hPol = nullptr;
   if (::RegOpenKeyExW(
-          HKEY_LOCAL_MACHINE,
+          root,
           L"SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy",
           0,
           KEY_READ,
@@ -629,8 +586,12 @@ bool IsMachineWideCameraBlocked() {
     }
     ::RegCloseKey(hPol);
   }
-
   return false;
+}
+
+bool IsCameraBlockedByGroupPolicy() {
+  return IsPolicyKeyCameraDenied(HKEY_LOCAL_MACHINE) ||
+         IsPolicyKeyCameraDenied(HKEY_CURRENT_USER);
 }
 
 flutter::EncodableMap ForceWindowsCameraAndMicAccess(bool elevateIfBlocked) {
@@ -646,8 +607,8 @@ flutter::EncodableMap ForceWindowsCameraAndMicAccess(bool elevateIfBlocked) {
   hkcuOk = WriteRegAllowString(HKEY_CURRENT_USER, kMicNonPackaged) && hkcuOk;
 
   int subkeysUpdated = 0;
-  subkeysUpdated += ForceAllowAllNonPackagedSubkeys(kWebcamNonPackaged);
-  subkeysUpdated += ForceAllowAllNonPackagedSubkeys(kMicNonPackaged);
+  subkeysUpdated += ForceAllowAraNonPackagedSubkeys(kWebcamNonPackaged);
+  subkeysUpdated += ForceAllowAraNonPackagedSubkeys(kMicNonPackaged);
 
   // Also explicitly register current executable path (with '\' replaced by '#') as "Allow"
   wchar_t exePathBuf[MAX_PATH] = {0};
@@ -663,14 +624,21 @@ flutter::EncodableMap ForceWindowsCameraAndMicAccess(bool elevateIfBlocked) {
     }
   }
 
-  bool hklmBlocked = IsMachineWideCameraBlocked();
-  if (hklmBlocked && elevateIfBlocked) {
+  bool hklmConsentBlocked = IsCameraBlockedByConsentStore();
+  bool groupPolicyBlocked = IsCameraBlockedByGroupPolicy();
+  bool uacCancelled = false;
+  bool timedOut = false;
+
+  // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+  // 1. This function runs on a background worker thread so the Win32 UI thread NEVER freezes.
+  // 2. When camera access is blocked by enterprise Group Policy (common on Windows Servers),
+  //    NEVER spawn an unsolicited `runas` UAC prompt; report groupPolicyBlocked cleanly instead.
+  if (hklmConsentBlocked && !groupPolicyBlocked && elevateIfBlocked) {
     std::wstring cmdArgs =
         L"/c reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam\" /v Value /t REG_SZ /d Allow /f"
         L" & reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam\\NonPackaged\" /v Value /t REG_SZ /d Allow /f"
         L" & reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\" /v Value /t REG_SZ /d Allow /f"
-        L" & reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged\" /v Value /t REG_SZ /d Allow /f"
-        L" & reg delete \"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy\" /v LetAppsAccessCamera /f";
+        L" & reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone\\NonPackaged\" /v Value /t REG_SZ /d Allow /f";
 
     SHELLEXECUTEINFOW sei = {sizeof(sei)};
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -680,18 +648,72 @@ flutter::EncodableMap ForceWindowsCameraAndMicAccess(bool elevateIfBlocked) {
     sei.nShow = SW_HIDE;
     if (::ShellExecuteExW(&sei)) {
       if (sei.hProcess != nullptr) {
-        ::WaitForSingleObject(sei.hProcess, 15000);
+        DWORD waitRes = ::WaitForSingleObject(sei.hProcess, 8000);
+        timedOut = (waitRes == WAIT_TIMEOUT);
         ::CloseHandle(sei.hProcess);
       }
-      hklmBlocked = IsMachineWideCameraBlocked();
+      hklmConsentBlocked = IsCameraBlockedByConsentStore();
+      groupPolicyBlocked = IsCameraBlockedByGroupPolicy();
+    } else if (::GetLastError() == ERROR_CANCELLED) {
+      uacCancelled = true;
     }
   }
 
+  const bool hklmBlocked = hklmConsentBlocked || groupPolicyBlocked;
   return flutter::EncodableMap{
       {flutter::EncodableValue("hkcuAllowed"), flutter::EncodableValue(hkcuOk)},
       {flutter::EncodableValue("hklmBlocked"), flutter::EncodableValue(hklmBlocked)},
+      {flutter::EncodableValue("hklmConsentBlocked"), flutter::EncodableValue(hklmConsentBlocked)},
+      {flutter::EncodableValue("groupPolicyBlocked"), flutter::EncodableValue(groupPolicyBlocked)},
+      {flutter::EncodableValue("uacCancelled"), flutter::EncodableValue(uacCancelled)},
+      {flutter::EncodableValue("timedOut"), flutter::EncodableValue(timedOut)},
       {flutter::EncodableValue("subkeysUpdated"), flutter::EncodableValue(subkeysUpdated)},
   };
+}
+
+bool IsAllowedShellOpenTarget(const std::wstring& wfile) {
+  if (wfile.empty()) return false;
+  std::wstring lower = wfile;
+  std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+
+  // Reject command separators or URI schemes passed through shellOpen
+  if (lower.find(L"://") != std::wstring::npos ||
+      lower.find(L'&') != std::wstring::npos ||
+      lower.find(L'|') != std::wstring::npos ||
+      lower.find(L';') != std::wstring::npos) {
+    return false;
+  }
+
+  // 1. Explicitly allowlisted Office executable names
+  static const wchar_t* kAllowedApps[] = {
+      L"winword.exe", L"winword",
+      L"excel.exe", L"excel",
+      L"powerpnt.exe", L"powerpnt",
+      L"wps.exe", L"wps",
+      L"et.exe", L"et",
+      L"wpp.exe", L"wpp",
+      L"soffice.exe", L"soffice",
+  };
+  for (const wchar_t* app : kAllowedApps) {
+    if (lower == app) {
+      return true;
+    }
+  }
+
+  // 2. Existing local Office/PDF document file ONLY (never arbitrary .exe/.bat/.cmd/.ps1/.vbs)
+  std::error_code ec;
+  std::filesystem::path p(wfile);
+  if (std::filesystem::is_regular_file(p, ec)) {
+    std::wstring ext = p.extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    if (ext == L".doc" || ext == L".docx" ||
+        ext == L".xls" || ext == L".xlsx" ||
+        ext == L".ppt" || ext == L".pptx" ||
+        ext == L".pdf") {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -705,6 +727,7 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
     AttachNativeMenuBar(windowHandle);
   }
 
+  g_kioskChannelAlive.store(true);
   g_kioskChannel = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger,
       "ara_desktop/kiosk_hook",
@@ -717,6 +740,7 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
 
         if (method == "setHook") {
           bool enable = false;
+          bool allowAltTab = false;
           const auto* args = call.arguments();
           if (args != nullptr) {
             if (std::holds_alternative<bool>(*args)) {
@@ -727,9 +751,13 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
               if (it != map.end() && std::holds_alternative<bool>(it->second)) {
                 enable = std::get<bool>(it->second);
               }
+              auto altIt = map.find(flutter::EncodableValue("allowAltTab"));
+              if (altIt != map.end() && std::holds_alternative<bool>(altIt->second)) {
+                allowAltTab = std::get<bool>(altIt->second);
+              }
             }
           }
-          SetKioskHookEnabled(enable);
+          SetKioskHookEnabled(enable, allowAltTab);
           result->Success(flutter::EncodableValue(true));
         } else if (method == "setWindowLock") {
           bool lock = false;
@@ -748,10 +776,90 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
           SetWindowControlsLocked(lock);
           result->Success(flutter::EncodableValue(true));
         } else if (method == "forceForeground") {
-          ForceWindowToForeground(g_mainWindowHandle);
-          result->Success(flutter::EncodableValue(true));
+          bool ok = ForceWindowToForeground(g_mainWindowHandle);
+          result->Success(flutter::EncodableValue(ok));
+        } else if (method == "blockUnauthorizedWindow") {
+          int64_t hwndVal = 0;
+          int64_t pidVal = 0;
+          const auto* args = call.arguments();
+          if (args != nullptr && std::holds_alternative<flutter::EncodableMap>(*args)) {
+            const auto& map = std::get<flutter::EncodableMap>(*args);
+            auto hit = map.find(flutter::EncodableValue("hwnd"));
+            if (hit != map.end()) {
+              if (std::holds_alternative<int64_t>(hit->second)) hwndVal = std::get<int64_t>(hit->second);
+              else if (std::holds_alternative<int32_t>(hit->second)) hwndVal = std::get<int32_t>(hit->second);
+            }
+            auto pit = map.find(flutter::EncodableValue("pid"));
+            if (pit != map.end()) {
+              if (std::holds_alternative<int64_t>(pit->second)) pidVal = std::get<int64_t>(pit->second);
+              else if (std::holds_alternative<int32_t>(pit->second)) pidVal = std::get<int32_t>(pit->second);
+            }
+          }
+
+          DWORD targetPid = static_cast<DWORD>(pidVal);
+          HWND targetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndVal));
+          if (targetPid != 0 && IsProcessHigherIntegrityThanSelf(targetPid)) {
+            result->Success(flutter::EncodableValue(flutter::EncodableMap{
+                {flutter::EncodableValue("blocked"), flutter::EncodableValue(false)},
+                {flutter::EncodableValue("elevated"), flutter::EncodableValue(true)},
+                {flutter::EncodableValue("foregroundAcquired"), flutter::EncodableValue(false)},
+            }));
+            return;
+          }
+
+          if (targetHwnd != nullptr && ::IsWindow(targetHwnd)) {
+            // Non-blocking async minimize so frozen/hung target apps can NEVER freeze ARA Assessment.
+            ::PostMessageW(targetHwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            ::ShowWindowAsync(targetHwnd, SW_MINIMIZE);
+          }
+          bool fgAcquired = ForceWindowToForeground(g_mainWindowHandle);
+          result->Success(flutter::EncodableValue(flutter::EncodableMap{
+              {flutter::EncodableValue("blocked"), flutter::EncodableValue(true)},
+              {flutter::EncodableValue("elevated"), flutter::EncodableValue(false)},
+              {flutter::EncodableValue("foregroundAcquired"), flutter::EncodableValue(fgAcquired)},
+          }));
+        } else if (method == "showUtilitiesMenu") {
+          double x = 8.0;
+          double y = 30.0;
+          const auto* args = call.arguments();
+          if (args != nullptr && std::holds_alternative<flutter::EncodableMap>(*args)) {
+            const auto& map = std::get<flutter::EncodableMap>(*args);
+            auto xit = map.find(flutter::EncodableValue("x"));
+            if (xit != map.end() && std::holds_alternative<double>(xit->second)) {
+              x = std::get<double>(xit->second);
+            }
+            auto yit = map.find(flutter::EncodableValue("y"));
+            if (yit != map.end() && std::holds_alternative<double>(yit->second)) {
+              y = std::get<double>(yit->second);
+            }
+          }
+          std::string selected;
+          if (g_mainWindowHandle != nullptr && ::IsWindow(g_mainWindowHandle)) {
+            POINT pt = {static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))};
+            ::ClientToScreen(g_mainWindowHandle, &pt);
+            HMENU hPopup = ::CreatePopupMenu();
+            if (hPopup != nullptr) {
+              ::AppendMenuW(hPopup, MF_STRING, ID_MENU_WORD, L"Microsoft Word");
+              ::AppendMenuW(hPopup, MF_STRING, ID_MENU_POWERPOINT, L"Microsoft PowerPoint");
+              ::SetForegroundWindow(g_mainWindowHandle);
+              UINT cmd = static_cast<UINT>(::TrackPopupMenuEx(
+                  hPopup,
+                  TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+                  pt.x,
+                  pt.y,
+                  g_mainWindowHandle,
+                  nullptr));
+              ::DestroyMenu(hPopup);
+              if (cmd == ID_MENU_WORD) {
+                selected = "word";
+              } else if (cmd == ID_MENU_POWERPOINT) {
+                selected = "powerpoint";
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(selected));
         } else if (method == "isHookActive") {
-          result->Success(flutter::EncodableValue(g_isAltTabBlocked));
+          result->Success(flutter::EncodableValue(g_isKioskHookActive));
         } else if (method == "isWindowLocked") {
           result->Success(flutter::EncodableValue(g_isWindowControlsLocked));
         } else if (method == "forceCameraAccess") {
@@ -764,14 +872,51 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
               elevateIfBlocked = std::get<bool>(it->second);
             }
           }
-          auto statusMap = ForceWindowsCameraAndMicAccess(elevateIfBlocked);
-          result->Success(flutter::EncodableValue(statusMap));
+          bool expectedInFlight = false;
+          if (!g_cameraCheckInFlight.compare_exchange_strong(expectedInFlight, true)) {
+            flutter::EncodableMap busyMap;
+            busyMap[flutter::EncodableValue("hkcuAllowed")] = flutter::EncodableValue(true);
+            busyMap[flutter::EncodableValue("hklmBlocked")] = flutter::EncodableValue(false);
+            busyMap[flutter::EncodableValue("hklmConsentBlocked")] = flutter::EncodableValue(false);
+            busyMap[flutter::EncodableValue("groupPolicyBlocked")] = flutter::EncodableValue(false);
+            busyMap[flutter::EncodableValue("uacCancelled")] = flutter::EncodableValue(false);
+            busyMap[flutter::EncodableValue("timedOut")] = flutter::EncodableValue(false);
+            busyMap[flutter::EncodableValue("subkeysUpdated")] = flutter::EncodableValue(0);
+            result->Success(flutter::EncodableValue(busyMap));
+            return;
+          }
+          HWND notifyHwnd = g_mainWindowHandle;
+          const uint64_t requestId = g_nextAsyncRequestId++;
+          g_pendingCameraResults[requestId] = std::move(result);
+          std::thread([elevateIfBlocked, notifyHwnd, requestId]() {
+            ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            auto* outcome = new CameraAccessOutcome();
+            outcome->requestId = requestId;
+            outcome->statusMap = ForceWindowsCameraAndMicAccess(elevateIfBlocked);
+            ::CoUninitialize();
+            g_cameraCheckInFlight.store(false);
+            if (g_kioskChannelAlive.load() && notifyHwnd != nullptr && ::IsWindow(notifyHwnd)) {
+              if (!::PostMessageW(notifyHwnd, WM_APP_CAMERA_ACCESS_RESULT, 0, reinterpret_cast<LPARAM>(outcome))) {
+                delete outcome;
+              }
+            } else {
+              delete outcome;
+            }
+          }).detach();
         } else if (method == "openWindowsCameraSettings") {
-          ::ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-webcam", nullptr, nullptr, SW_SHOWNORMAL);
+          // Defense-in-depth: refuse opening Windows Settings while exam kiosk hook is active.
+          if (g_isKioskHookActive) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          // Offload ShellExecuteW off the Win32 UI thread to prevent WH_KEYBOARD_LL timeout stalls.
+          std::thread([]() {
+            ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            ::ShellExecuteW(nullptr, L"open", L"ms-settings:privacy-webcam", nullptr, nullptr, SW_SHOWNORMAL);
+            ::CoUninitialize();
+          }).detach();
           result->Success(flutter::EncodableValue(true));
         } else if (method == "shellOpen") {
-          // Launch an app via ShellExecute (honours "App Paths", e.g. powerpnt.exe) WITHOUT spawning
-          // a cmd.exe console window. SEE_MASK_FLAG_NO_UI suppresses the modal "cannot find" error box.
           std::string file;
           std::string params;
           const auto* args = call.arguments();
@@ -794,19 +939,41 @@ void RegisterKioskHookChannel(flutter::BinaryMessenger* messenger, HWND windowHa
             }
             return w;
           };
-          bool ok = false;
-          if (!file.empty()) {
-            std::wstring wfile = toWide(file);
-            std::wstring wparams = toWide(params);
+          std::wstring wfile = toWide(file);
+          std::wstring wparams = toWide(params);
+          if (wfile.empty() || !IsAllowedShellOpenTarget(wfile)) {
+#ifndef NDEBUG
+            std::cerr << "[KioskHook] Blocked unauthorized shellOpen target: " << file << std::endl;
+#endif
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+          // Execute ShellExecuteExW on a background thread so slow Office/AV launches NEVER block
+          // the Win32 UI thread or exceed Windows' 300ms LowLevelHooksTimeout (WH_KEYBOARD_LL unhook).
+          HWND notifyHwnd = g_mainWindowHandle;
+          const uint64_t requestId = g_nextAsyncRequestId++;
+          g_pendingShellOpenResults[requestId] = std::move(result);
+          std::thread([wfile = std::move(wfile), wparams = std::move(wparams), notifyHwnd, requestId]() {
+            ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             SHELLEXECUTEINFOW sei = {sizeof(sei)};
             sei.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
             sei.lpVerb = L"open";
             sei.lpFile = wfile.c_str();
             sei.lpParameters = wparams.empty() ? nullptr : wparams.c_str();
             sei.nShow = SW_SHOWNORMAL;
-            ok = ::ShellExecuteExW(&sei) == TRUE;
-          }
-          result->Success(flutter::EncodableValue(ok));
+            bool ok = ::ShellExecuteExW(&sei) == TRUE;
+            ::CoUninitialize();
+
+            auto* outcome = new ShellOpenOutcome{requestId, ok};
+            if (g_kioskChannelAlive.load() && notifyHwnd != nullptr && ::IsWindow(notifyHwnd)) {
+              if (!::PostMessageW(notifyHwnd, WM_APP_SHELL_OPEN_RESULT, 0, reinterpret_cast<LPARAM>(outcome))) {
+                delete outcome;
+              }
+            } else {
+              delete outcome;
+            }
+          }).detach();
         } else if (method == "cleanup") {
           CleanupKioskHook();
           result->Success(flutter::EncodableValue(true));

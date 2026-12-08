@@ -189,11 +189,26 @@ class OfficeLauncherService {
             }
             continue;
           }
-          // 2. Commands with arguments (e.g. "soffice.exe --writer") still need cmd /c start.
+          // 2. Commands with arguments (e.g. "soffice.exe --writer"): launch directly detached
+          //    without cmd.exe so no console window flashes or triggers the kiosk watchdog.
           try {
-            final result = await Process.run('cmd', ['/c', 'start', '', ...cmd.split(' ')]);
-            if (result.exitCode == 0) {
-              debugPrint('[OfficeLauncher] Successfully launched $name via Windows command: $cmd');
+            final parts = cmd.split(' ');
+            final exe = parts.first;
+            final args = parts.sublist(1);
+            final candidatePaths = <String>[
+              r'C:\Program Files\LibreOffice\program\' + exe,
+              r'C:\Program Files (x86)\LibreOffice\program\' + exe,
+            ];
+            String? resolvedExe;
+            for (final candidate in candidatePaths) {
+              if (await File(candidate).exists()) {
+                resolvedExe = candidate;
+                break;
+              }
+            }
+            if (resolvedExe != null) {
+              await Process.start(resolvedExe, args, mode: ProcessStartMode.detached);
+              debugPrint('[OfficeLauncher] Launched $name directly without cmd.exe: $resolvedExe $args');
               return OfficeLaunchResult(
                 success: true,
                 message: 'Berhasil membuka $name.',

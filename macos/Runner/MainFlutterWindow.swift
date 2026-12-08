@@ -405,6 +405,9 @@ extension InAppWebView {
     guard !hasInstalledSslBypass else { return }
     hasInstalledSslBypass = true
 
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+    // NEVER bypass TLS certificate validation in Release builds (only in DEBUG local dev).
+    #if DEBUG
     swizzleInstanceMethod(
       targetClass: InAppWebView.self,
       original: #selector(WKNavigationDelegate.webView(_:didReceive:completionHandler:)),
@@ -418,6 +421,7 @@ extension InAppWebView {
         replacement: #selector(InAppWebView.ara_webView(_:authenticationChallenge:shouldAllowDeprecatedTLS:))
       )
     }
+    #endif
 
     if #available(macOS 10.12, *) {
       swizzleInstanceMethod(

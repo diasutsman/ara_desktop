@@ -24,6 +24,125 @@ namespace flutter_inappwebview_plugin
 
   namespace
   {
+    std::string toLowerAscii(std::string s)
+    {
+      for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') {
+          ch = static_cast<char>(ch - 'A' + 'a');
+        }
+      }
+      return s;
+    }
+
+    std::string trimLeadingWhitespaceAndControl(const std::string& rawUrl)
+    {
+      size_t start = 0;
+      while (start < rawUrl.size() && static_cast<unsigned char>(rawUrl[start]) <= 0x20) {
+        ++start;
+      }
+      return rawUrl.substr(start);
+    }
+
+    bool isBlockedNavigationScheme(const std::string& rawUrl)
+    {
+      const std::string lower = toLowerAscii(trimLeadingWhitespaceAndControl(rawUrl));
+      return lower.rfind("edge://", 0) == 0 ||
+             lower.rfind("chrome://", 0) == 0 ||
+             lower.rfind("chrome-extension://", 0) == 0 ||
+             lower.rfind("devtools://", 0) == 0 ||
+             lower.rfind("view-source:", 0) == 0 ||
+             lower.rfind("file:", 0) == 0 ||
+             lower.rfind("ms-settings:", 0) == 0 ||
+             lower.rfind("microsoft-edge:", 0) == 0 ||
+             lower.rfind("search-ms:", 0) == 0 ||
+             lower.rfind("shell:", 0) == 0 ||
+             lower.rfind("javascript:", 0) == 0 ||
+             lower.rfind("data:", 0) == 0;
+    }
+
+    bool isTrustedPortalOrigin(const std::string& rawUrl, bool allowLocalhost)
+    {
+      const std::string lower = toLowerAscii(trimLeadingWhitespaceAndControl(rawUrl));
+      const auto schemeEnd = lower.find("://");
+      if (schemeEnd == std::string::npos) {
+        return false;
+      }
+      const std::string scheme = lower.substr(0, schemeEnd);
+      // In Release mode (!allowLocalhost), require strict HTTPS to prevent plaintext downgrade.
+      if (!allowLocalhost) {
+        if (scheme != "https") {
+          return false;
+        }
+      } else if (scheme != "http" && scheme != "https") {
+        return false;
+      }
+      const size_t hostStart = schemeEnd + 3;
+      const size_t authorityEnd = lower.find_first_of("/?#", hostStart);
+      std::string authority = authorityEnd == std::string::npos
+        ? lower.substr(hostStart)
+        : lower.substr(hostStart, authorityEnd - hostStart);
+      const auto atPos = authority.rfind('@');
+      if (atPos != std::string::npos) {
+        authority = authority.substr(atPos + 1);
+      }
+      const auto colonPos = authority.find(':');
+      const std::string host = colonPos == std::string::npos ? authority : authority.substr(0, colonPos);
+      if (host.empty()) {
+        return false;
+      }
+      if (host == "ara-assessment.com" ||
+          (host.size() > 19 && host.compare(host.size() - 19, 19, ".ara-assessment.com") == 0)) {
+        return true;
+      }
+      if (allowLocalhost &&
+          (host == "localhost" || host == "127.0.0.1" || host.rfind("192.168.", 0) == 0 || host.rfind("10.", 0) == 0)) {
+        return true;
+      }
+      return false;
+    }
+
+    // Strict scheme + host allowlist for Release main-frame navigations & popups.
+    // Replaces blocklist-only filtering so external OS URI handlers (ms-windows-store:,
+    // ms-calculator:, mailto:, ms-word:, etc.) can NEVER be invoked from WebView2.
+    bool isAllowedMainFrameUrl(const std::string& rawUrl, bool allowDev, bool allowAboutBlank)
+    {
+      const std::string lower = toLowerAscii(trimLeadingWhitespaceAndControl(rawUrl));
+      if (lower.empty()) {
+        return allowAboutBlank;
+      }
+      if (isBlockedNavigationScheme(lower)) {
+        return false;
+      }
+      if (allowDev) {
+        return true;
+      }
+      if (lower == "about:blank") {
+        return allowAboutBlank;
+      }
+      if (lower.rfind("blob:", 0) == 0) {
+        return isTrustedPortalOrigin(lower.substr(5), false);
+      }
+      return isTrustedPortalOrigin(lower, false);
+    }
+
+    bool isAllowedSubframeUrl(const std::string& rawUrl, bool allowDev)
+    {
+      const std::string lower = toLowerAscii(trimLeadingWhitespaceAndControl(rawUrl));
+      if (lower.empty()) {
+        return true;
+      }
+      if (isBlockedNavigationScheme(lower)) {
+        return false;
+      }
+      if (allowDev) {
+        return true;
+      }
+      return lower == "about:blank" ||
+             lower == "about:srcdoc" ||
+             lower.rfind("https://", 0) == 0 ||
+             lower.rfind("blob:", 0) == 0;
+    }
+
     std::optional<std::wstring> extractHttpOriginWide(const std::string& rawUrl)
     {
       if (rawUrl.empty()) {
@@ -73,9 +192,6 @@ namespace flutter_inappwebview_plugin
       const COREWEBVIEW2_PERMISSION_KIND allowedKinds[] = {
         COREWEBVIEW2_PERMISSION_KIND_CAMERA,
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
         COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
       };
 
@@ -103,15 +219,18 @@ namespace flutter_inappwebview_plugin
       std::cerr << "Cannot create CoreWebView2." << std::endl;
     }
 
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
     if (this->webViewCompositionController) {
       if (!createSurface(parentWindow, plugin->inAppWebViewManager->compositor())) {
         std::cerr << "Cannot create InAppWebView surface." << std::endl;
       }
       registerSurfaceEventHandlers();
     }
-    else {
+    else
+#endif
+    {
       this->webViewController->put_IsVisible(true);
-      // Resize WebView to fit the bounds of the parent window
+      // Resize WebView to fit the bounds of the parent container window
       RECT bounds;
       GetClientRect(parentWindow, &bounds);
       this->webViewController->put_Bounds(bounds);
@@ -262,18 +381,58 @@ namespace flutter_inappwebview_plugin
     wil::com_ptr<ICoreWebView2Settings> webView2Settings;
     auto hrWebView2Settings = webView->get_Settings(&webView2Settings);
     if (succeededOrLog(hrWebView2Settings)) {
+      const bool allowDevFeatures = (settings && settings->isInspectable);
       webView2Settings->put_IsScriptEnabled(settings->javaScriptEnabled);
       webView2Settings->put_IsZoomControlEnabled(settings->supportZoom);
-      webView2Settings->put_AreDevToolsEnabled(settings->isInspectable);
-      webView2Settings->put_AreDefaultContextMenusEnabled(!settings->disableContextMenu);
+      webView2Settings->put_AreDevToolsEnabled(allowDevFeatures ? TRUE : FALSE);
+      // Keep default context menu pipeline enabled so ContextMenuRequested fires and
+      // filters items down to Cut/Copy/Paste/SelectAll/Undo/Redo in release mode.
+      webView2Settings->put_AreDefaultContextMenusEnabled(TRUE);
       webView2Settings->put_IsStatusBarEnabled(FALSE);
-    // Default WebView2 alert/confirm/prompt dialogs are NOT clickable when the WebView is hosted
-    // through a CompositionController (Flutter texture). Route them to Dart via ScriptDialogOpening.
-    failedLog(webView2Settings->put_AreDefaultScriptDialogsEnabled(FALSE));
+      webView2Settings->put_IsBuiltInErrorPageEnabled(allowDevFeatures ? TRUE : FALSE);
+      // Default WebView2 alert/confirm/prompt dialogs are routed to Dart via ScriptDialogOpening.
+      failedLog(webView2Settings->put_AreDefaultScriptDialogsEnabled(FALSE));
+
+      // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+      // Harden WebView2 in Release builds: disable browser accelerator keys, autofill,
+      // password autosave (shared lab PCs), pinch zoom, swipe navigation, PDF print/save
+      // toolbar (prevents Save-As Common File Dialog shell escape), and SmartScreen popups.
+      wil::com_ptr<ICoreWebView2Settings3> webView2Settings3;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings3))) && webView2Settings3) {
+        webView2Settings3->put_AreBrowserAcceleratorKeysEnabled(allowDevFeatures ? TRUE : FALSE);
+      }
+
+      wil::com_ptr<ICoreWebView2Settings4> webView2Settings4;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings4))) && webView2Settings4) {
+        webView2Settings4->put_IsGeneralAutofillEnabled(allowDevFeatures ? TRUE : FALSE);
+        webView2Settings4->put_IsPasswordAutosaveEnabled(allowDevFeatures ? TRUE : FALSE);
+      }
+
+      wil::com_ptr<ICoreWebView2Settings5> webView2Settings5;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings5))) && webView2Settings5) {
+        webView2Settings5->put_IsPinchZoomEnabled(settings->supportZoom ? TRUE : FALSE);
+      }
 
       wil::com_ptr<ICoreWebView2Settings6> webView2Settings6;
       if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings6))) && webView2Settings6) {
         webView2Settings6->put_IsSwipeNavigationEnabled(FALSE);
+      }
+
+      wil::com_ptr<ICoreWebView2Settings7> webView2Settings7;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings7))) && webView2Settings7) {
+        const auto kHiddenPdfItems =
+          COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE |
+          COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT |
+          COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS |
+          COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN |
+          COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS;
+        webView2Settings7->put_HiddenPdfToolbarItems(
+          allowDevFeatures ? COREWEBVIEW2_PDF_TOOLBAR_ITEMS_NONE : kHiddenPdfItems);
+      }
+
+      wil::com_ptr<ICoreWebView2Settings8> webView2Settings8;
+      if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings8))) && webView2Settings8) {
+        webView2Settings8->put_IsReputationCheckingRequired(FALSE);
       }
 
       wil::com_ptr<ICoreWebView2Settings2> webView2Settings2;
@@ -287,14 +446,22 @@ namespace flutter_inappwebview_plugin
     wil::com_ptr<ICoreWebView2Controller2> webViewController2;
     if (succeededOrLog(webViewController->QueryInterface(IID_PPV_ARGS(&webViewController2)))) {
       if (!settings->transparentBackground) {
-        webViewController2->put_DefaultBackgroundColor({ 0, 255, 255, 255 });
+        webViewController2->put_DefaultBackgroundColor({ 255, 43, 43, 43 });
       }
     }
 
+    // Block external drag-and-drop (e.g. dragging https://chatgpt.com from Word onto WebView2)
+    wil::com_ptr<ICoreWebView2Controller4> webViewController4;
+    if (SUCCEEDED(webViewController->QueryInterface(IID_PPV_ARGS(&webViewController4))) && webViewController4) {
+      webViewController4->put_AllowExternalDrop((settings && settings->isInspectable) ? TRUE : FALSE);
+    }
+
+    auto alive = alive_;
     // required to make Runtime events work
     failedLog(webView->CallDevToolsProtocolMethod(L"Runtime.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+      [alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
       {
+        if (!*alive) return S_OK;
         failedLog(errorCode);
         return S_OK;
       }
@@ -302,8 +469,9 @@ namespace flutter_inappwebview_plugin
 
     // required to make Page events work and to add User Scripts
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.enable", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+      [alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
       {
+        if (!*alive) return S_OK;
         failedLog(errorCode);
         return S_OK;
       }
@@ -315,8 +483,9 @@ namespace flutter_inappwebview_plugin
     // false (pauses every Document navigation for a redundant JSON parse + Fetch.continueRequest).
     if (settings && settings->useShouldOverrideUrlLoading) {
       failedLog(webView->CallDevToolsProtocolMethod(L"Fetch.enable", L"{\"patterns\": [{\"resourceType\": \"Document\", \"requestStage\": \"Request\"}]}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-        [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+        [alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
         {
+          if (!*alive) return S_OK;
           failedLog(errorCode);
           return S_OK;
         }
@@ -324,11 +493,16 @@ namespace flutter_inappwebview_plugin
     }
 
     failedLog(webView->CallDevToolsProtocolMethod(L"Page.getFrameTree", L"{}", Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-      [this](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+      [this, alive](HRESULT errorCode, LPCWSTR returnObjectAsJson)
       {
-        if (succeededOrLog(errorCode)) {
-          auto treeJson = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
-          pageFrameId_ = treeJson["frameTree"]["frame"]["id"].get<std::string>();
+        if (!*alive) return S_OK;
+        if (succeededOrLog(errorCode) && returnObjectAsJson) {
+          auto treeJson = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson), nullptr, false);
+          if (!treeJson.is_discarded() && treeJson.contains("frameTree") &&
+              treeJson["frameTree"].contains("frame") &&
+              treeJson["frameTree"]["frame"].contains("id")) {
+            pageFrameId_ = treeJson["frameTree"]["frame"]["id"].get<std::string>();
+          }
         }
         return S_OK;
       }
@@ -342,6 +516,7 @@ namespace flutter_inappwebview_plugin
     }
 
     grantOriginPermissionsOnProfile(webView.get(), "https://ara-assessment.com");
+    grantedPermissionOrigins_.insert("https://ara-assessment.com");
 
     registerEventHandlers();
   }
@@ -352,18 +527,22 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    auto alive = alive_;
     wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> fetchRequestPausedEventReceiver;
 
-    if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Fetch.requestPaused", &fetchRequestPausedEventReceiver))) {
+    if (settings && settings->useShouldOverrideUrlLoading &&
+        succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Fetch.requestPaused", &fetchRequestPausedEventReceiver))) {
       failedAndLog(fetchRequestPausedEventReceiver->add_DevToolsProtocolEventReceived(
         Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-          [this](
+          [this, alive](
             ICoreWebView2* sender,
             ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT
           {
+            if (!*alive) return S_OK;
             wil::unique_cotaskmem_string json;
-            if (succeededOrLog(args->get_ParameterObjectAsJson(&json))) {
-              auto requestPausedData = nlohmann::json::parse(wide_to_utf8(json.get()));
+            if (succeededOrLog(args->get_ParameterObjectAsJson(&json)) && json) {
+              auto requestPausedData = nlohmann::json::parse(wide_to_utf8(json.get()), nullptr, false);
+              if (requestPausedData.is_discarded()) return S_OK;
 
               auto requestId = requestPausedData.at("requestId").get<std::string>();
               auto resourceType = requestPausedData.at("resourceType").get<std::string>();
@@ -494,30 +673,50 @@ namespace flutter_inappwebview_plugin
 
     failedLog(webView->add_NavigationStarting(
       Callback<ICoreWebView2NavigationStartingEventHandler>(
-        [this](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args)
+        [this, alive](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args)
         {
+          if (!*alive) return S_OK;
           isLoading_ = true;
+
+          wil::unique_cotaskmem_string uri = nullptr;
+          std::optional<std::string> url = SUCCEEDED(args->get_Uri(&uri)) && uri ? wide_to_utf8(uri.get()) : std::optional<std::string>{};
+          const bool allowDev = (settings && settings->isInspectable);
+          if (url.has_value()) {
+            const std::string& urlVal = url.value();
+            // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+            // Strict main-frame scheme + host allowlist in Release prevents external sites,
+            // drag-and-drop URLs, plaintext HTTP downgrades, and OS URI protocol escapes.
+            if (!isAllowedMainFrameUrl(urlVal, allowDev, true)) {
+              isLoading_ = false;
+              args->put_Cancel(TRUE);
+              return S_OK;
+            }
+            if (isTrustedPortalOrigin(urlVal, allowDev)) {
+              auto originOpt = extractHttpOriginWide(urlVal);
+              if (originOpt.has_value()) {
+                const std::string originKey = wide_to_utf8(originOpt->c_str());
+                if (grantedPermissionOrigins_.insert(originKey).second) {
+                  grantOriginPermissionsOnProfile(sender, urlVal);
+                }
+              }
+            }
+          }
 
           if (!channelDelegate) {
             args->put_Cancel(false);
             return S_OK;
           }
 
-          wil::unique_cotaskmem_string uri = nullptr;
-          std::optional<std::string> url = SUCCEEDED(args->get_Uri(&uri)) ? wide_to_utf8(uri.get()) : std::optional<std::string>{};
-          if (url.has_value()) {
-            grantOriginPermissionsOnProfile(sender, url.value());
-          }
-
           wil::unique_cotaskmem_string requestMethod = nullptr;
           wil::com_ptr<ICoreWebView2HttpRequestHeaders> requestHeaders = nullptr;
-          std::optional<std::map<std::string, std::string>> headers = std::optional<std::map<std::string, std::string>>{};
-          if (SUCCEEDED(args->get_RequestHeaders(&requestHeaders))) {
+          std::optional<std::map<std::string, std::string>> headers = std::nullopt;
+          // Skip enumerating 15+ HTTP headers over COM when shouldOverrideUrlLoading is disabled.
+          if (settings && settings->useShouldOverrideUrlLoading && SUCCEEDED(args->get_RequestHeaders(&requestHeaders)) && requestHeaders) {
             headers = std::make_optional<std::map<std::string, std::string>>({});
             wil::com_ptr<ICoreWebView2HttpHeadersCollectionIterator> iterator;
             requestHeaders->GetIterator(&iterator);
             BOOL hasCurrent = FALSE;
-            while (SUCCEEDED(iterator->get_HasCurrentHeader(&hasCurrent)) && hasCurrent) {
+            while (iterator && SUCCEEDED(iterator->get_HasCurrentHeader(&hasCurrent)) && hasCurrent) {
               wil::unique_cotaskmem_string name;
               wil::unique_cotaskmem_string value;
 
@@ -583,6 +782,9 @@ namespace flutter_inappwebview_plugin
 
           UINT64 navigationId;
           if (SUCCEEDED(args->get_NavigationId(&navigationId))) {
+            if (navigationActions_.size() > 16) {
+              navigationActions_.clear();
+            }
             navigationActions_.insert({ navigationId, navigationAction });
           }
 
@@ -595,23 +797,44 @@ namespace flutter_inappwebview_plugin
 
           return S_OK;
         }
-      ).Get(), nullptr));
+      ).Get(), &navStartingToken_));
+
+    // Also enforce strict scheme allowlist inside subframes/iframes
+    failedLog(webView->add_FrameNavigationStarting(
+      Callback<ICoreWebView2NavigationStartingEventHandler>(
+        [this, alive](ICoreWebView2* /*sender*/, ICoreWebView2NavigationStartingEventArgs* args)
+        {
+          if (!*alive) return S_OK;
+          wil::unique_cotaskmem_string uri = nullptr;
+          if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            const std::string urlVal = wide_to_utf8(uri.get());
+            const bool allowDev = (settings && settings->isInspectable);
+            if (!isAllowedSubframeUrl(urlVal, allowDev)) {
+              args->put_Cancel(TRUE);
+              return S_OK;
+            }
+          }
+          return S_OK;
+        }
+      ).Get(), &frameNavStartingToken_));
 
     failedLog(webView->add_ContentLoading(
       Callback<ICoreWebView2ContentLoadingEventHandler>(
-        [this](ICoreWebView2* sender, ICoreWebView2ContentLoadingEventArgs* args)
+        [this, alive](ICoreWebView2* sender, ICoreWebView2ContentLoadingEventArgs* args)
         {
+          if (!*alive) return S_OK;
           if (channelDelegate) {
             channelDelegate->onProgressChanged(33);
           }
           return S_OK;
         }
-      ).Get(), nullptr));
+      ).Get(), &contentLoadingToken_));
 
     failedLog(webView->add_NavigationCompleted(
       Callback<ICoreWebView2NavigationCompletedEventHandler>(
-        [this](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args)
+        [this, alive](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args)
         {
+          if (!*alive) return S_OK;
           isLoading_ = false;
 
           evaluateJavascript(PLATFORM_READY_JS_SOURCE, ContentWorld::page(), nullptr);
@@ -661,11 +884,12 @@ namespace flutter_inappwebview_plugin
 
           return S_OK;
         }
-      ).Get(), nullptr));
+      ).Get(), &navCompletedToken_));
 
     failedLog(webView->add_DocumentTitleChanged(Callback<ICoreWebView2DocumentTitleChangedEventHandler>(
-      [this](ICoreWebView2* sender, IUnknown* args)
+      [this, alive](ICoreWebView2* sender, IUnknown* args)
       {
+        if (!*alive) return S_OK;
         if (channelDelegate) {
           wil::unique_cotaskmem_string title;
           sender->get_DocumentTitle(&title);
@@ -673,11 +897,12 @@ namespace flutter_inappwebview_plugin
         }
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &docTitleToken_));
 
     failedLog(webView->add_HistoryChanged(Callback<ICoreWebView2HistoryChangedEventHandler>(
-      [this](ICoreWebView2* sender, IUnknown* args)
+      [this, alive](ICoreWebView2* sender, IUnknown* args)
       {
+        if (!*alive) return S_OK;
         if (channelDelegate) {
           std::optional<bool> isReload = std::nullopt;
           if (lastNavigationAction_ && lastNavigationAction_->navigationType.has_value()) {
@@ -687,31 +912,32 @@ namespace flutter_inappwebview_plugin
         }
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &historyChangedToken_));
 
     failedLog(webView->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-      [this](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args)
+      [this, alive](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args)
       {
-        if (!channelDelegate) {
+        if (!*alive || !channelDelegate) {
           return S_OK;
         }
 
         wil::unique_cotaskmem_string json;
-        if (succeededOrLog(args->get_WebMessageAsJson(&json))) {
-          auto message = nlohmann::json::parse(wide_to_utf8(json.get()));
+        if (succeededOrLog(args->get_WebMessageAsJson(&json)) && json) {
+          auto message = nlohmann::json::parse(wide_to_utf8(json.get()), nullptr, false);
 
-          if (message.is_object() && message.contains("name") && message.at("name").is_string() && message.contains("body") && message.at("body").is_object()) {
+          if (!message.is_discarded() && message.is_object() && message.contains("name") && message.at("name").is_string() && message.contains("body") && message.at("body").is_object()) {
             auto name = message.at("name").get<std::string>();
             auto body = message.at("body").get<nlohmann::json>();
 
             if (name.compare("callHandler") == 0 && body.contains("handlerName") && body.at("handlerName").is_string()) {
               auto handlerName = body.at("handlerName").get<std::string>();
-              auto callHandlerID = body.at("_callHandlerID").is_number_integer() ? body.at("_callHandlerID").get<int64_t>() : 0;
-              std::string handlerArgs = body.at("args").is_string() ? body.at("args").get<std::string>() : "";
+              auto callHandlerID = body.contains("_callHandlerID") && body.at("_callHandlerID").is_number_integer() ? body.at("_callHandlerID").get<int64_t>() : 0;
+              std::string handlerArgs = body.contains("args") && body.at("args").is_string() ? body.at("args").get<std::string>() : "";
 
               auto callback = std::make_unique<WebViewChannelDelegate::CallJsHandlerCallback>();
-              callback->defaultBehaviour = [this, callHandlerID](const std::optional<const flutter::EncodableValue*> response)
+              callback->defaultBehaviour = [this, alive, callHandlerID](const std::optional<const flutter::EncodableValue*> response)
                 {
+                  if (!*alive) return;
                   std::string json = "null";
                   if (response.has_value() && !response.value()->IsNull()) {
                     json = std::get<std::string>(*(response.value()));
@@ -722,8 +948,9 @@ namespace flutter_inappwebview_plugin
                       delete window." + JAVASCRIPT_BRIDGE_NAME + "[" + std::to_string(callHandlerID) + "]; \
                     }", ContentWorld::page(), nullptr);
                 };
-              callback->error = [this, callHandlerID](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+              callback->error = [this, alive, callHandlerID](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
                 {
+                  if (!*alive) return;
                   auto errorMessage = error_code + ", " + error_message;
                   debugLog(errorMessage);
 
@@ -739,24 +966,25 @@ namespace flutter_inappwebview_plugin
 
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &webMessageToken_));
 
-    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> consoleMessageReceiver;
-    if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Runtime.consoleAPICalled", &consoleMessageReceiver))) {
-      failedLog(consoleMessageReceiver->add_DevToolsProtocolEventReceived(
+    if (succeededOrLog(webView->GetDevToolsProtocolEventReceiver(L"Runtime.consoleAPICalled", &consoleMessageReceiver_)) && consoleMessageReceiver_) {
+      failedLog(consoleMessageReceiver_->add_DevToolsProtocolEventReceived(
         Callback<ICoreWebView2DevToolsProtocolEventReceivedEventHandler>(
-          [this](
+          [this, alive](
             ICoreWebView2* sender,
             ICoreWebView2DevToolsProtocolEventReceivedEventArgs* args) -> HRESULT
           {
-
-            if (!channelDelegate) {
+            if (!*alive || !channelDelegate) {
               return S_OK;
             }
 
             wil::unique_cotaskmem_string json;
-            if (succeededOrLog(args->get_ParameterObjectAsJson(&json))) {
-              auto consoleMessageJson = nlohmann::json::parse(wide_to_utf8(json.get()));
+            if (succeededOrLog(args->get_ParameterObjectAsJson(&json)) && json) {
+              auto consoleMessageJson = nlohmann::json::parse(wide_to_utf8(json.get()), nullptr, false);
+              if (consoleMessageJson.is_discarded() || !consoleMessageJson.contains("type") || !consoleMessageJson["type"].is_string()) {
+                return S_OK;
+              }
 
               auto level = consoleMessageJson.at("type").get<std::string>();
               int64_t messageLevel = 1;
@@ -776,29 +1004,46 @@ namespace flutter_inappwebview_plugin
                 messageLevel = 2;
               }
 
+              // Drop noisy log/debug/info in C++ before args dumping & Flutter MethodChannel IPC in Release.
+              if ((!settings || !settings->isInspectable) && messageLevel < 2) {
+                return S_OK;
+              }
+
+              if (!consoleMessageJson.contains("args") || !consoleMessageJson["args"].is_array()) {
+                return S_OK;
+              }
               auto consoleArgs = consoleMessageJson.at("args").get<std::vector<nlohmann::json>>();
-              auto message = join(functional_map(consoleArgs, [](const nlohmann::json& json) { return json.contains("value") ? json.at("value").dump() : (json.contains("description") ? json.at("description").dump() : json.dump()); }), std::string{ " " });
+              auto message = join(functional_map(consoleArgs, [](const nlohmann::json& j) { return j.contains("value") ? j.at("value").dump() : (j.contains("description") ? j.at("description").dump() : j.dump()); }), std::string{ " " });
               channelDelegate->onConsoleMessage(message, messageLevel);
             }
 
             return S_OK;
           })
-        .Get(), nullptr));
+        .Get(), &consoleApiToken_));
     }
 
     failedLog(webView->add_NewWindowRequested(
       Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-        [this](ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args)
+        [this, alive](ICoreWebView2* sender, ICoreWebView2NewWindowRequestedEventArgs* args)
         {
+          if (!*alive) return S_OK;
+          wil::unique_cotaskmem_string uri = nullptr;
+          std::optional<std::string> url = SUCCEEDED(args->get_Uri(&uri)) && uri ? wide_to_utf8(uri.get()) : std::optional<std::string>{};
+          const bool allowDev = (settings && settings->isInspectable);
+
+          // Synchronously reject any non-portal URL, about:blank, or OS URI protocol in Release mode.
+          if (!url.has_value() || !isAllowedMainFrameUrl(url.value(), allowDev, false)) {
+            failedLog(args->put_Handled(TRUE));
+            return S_OK;
+          }
+
           wil::com_ptr<ICoreWebView2Deferral> deferral;
           if (channelDelegate && plugin && plugin->inAppWebViewManager && succeededOrLog(args->GetDeferral(&deferral))) {
             plugin->inAppWebViewManager->windowAutoincrementId++;
             int64_t windowId = plugin->inAppWebViewManager->windowAutoincrementId;
+            wil::com_ptr<ICoreWebView2NewWindowRequestedEventArgs> argsRef(args);
             auto newWindowRequestedArgs = std::make_unique<NewWindowRequestedArgs>(args, deferral);
             plugin->inAppWebViewManager->windowWebViews.insert({ windowId, std::move(newWindowRequestedArgs) });
-
-            wil::unique_cotaskmem_string uri = nullptr;
-            std::optional<std::string> url = SUCCEEDED(args->get_Uri(&uri)) ? wide_to_utf8(uri.get()) : std::optional<std::string>{};
 
             BOOL hasGesture;
             if (FAILED(args->get_IsUserInitiated(&hasGesture))) {
@@ -820,54 +1065,62 @@ namespace flutter_inappwebview_plugin
               std::move(windowFeatures));
 
             auto callback = std::make_unique<WebViewChannelDelegate::CreateWindowCallback>();
-            auto defaultBehaviour = [this, windowId, urlRequest, deferral, args](const std::optional<const bool> handledByClient)
+            // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+            // NEVER call loadUrl(urlRequest) on the main WebView when Dart rejects a popup!
+            // Hold a COM ref (argsRef) and complete handled+deferral BEFORE erasing windowWebViews.
+            auto defaultBehaviour = [this, alive, windowId, deferral, argsRef](const std::optional<const bool> handledByClient)
               {
-                if (plugin && plugin->inAppWebViewManager && map_contains(plugin->inAppWebViewManager->windowWebViews, windowId)) {
+                failedLog(argsRef->put_Handled(TRUE));
+                failedLog(deferral->Complete());
+                if (*alive && plugin && plugin->inAppWebViewManager && map_contains(plugin->inAppWebViewManager->windowWebViews, windowId)) {
                   plugin->inAppWebViewManager->windowWebViews.erase(windowId);
                 }
-                loadUrl(urlRequest);
-                failedLog(args->put_Handled(TRUE));
-                failedLog(deferral->Complete());
               };
-            callback->nonNullSuccess = [this, deferral, args](const bool handledByClient)
+            callback->nonNullSuccess = [](const bool handledByClient)
               {
                 return !handledByClient;
               };
             callback->defaultBehaviour = defaultBehaviour;
-            callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+            callback->error = [defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
               {
                 debugLog(error_code + ", " + error_message);
                 defaultBehaviour(std::nullopt);
               };
             channelDelegate->onCreateWindow(std::move(createWindowAction), std::move(callback));
           }
+          else {
+            failedLog(args->put_Handled(TRUE));
+          }
           return S_OK;
         }
-      ).Get(), nullptr));
+      ).Get(), &newWindowToken_));
 
     failedLog(webView->add_WindowCloseRequested(Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
-      [this](ICoreWebView2* sender, IUnknown* args)
+      [this, alive](ICoreWebView2* sender, IUnknown* args)
       {
+        if (!*alive) return S_OK;
         if (channelDelegate) {
           channelDelegate->onCloseWindow();
         }
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &windowCloseToken_));
 
     failedLog(webView->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>(
-      [this](ICoreWebView2* sender, ICoreWebView2PermissionRequestedEventArgs* args)
+      [this, alive](ICoreWebView2* sender, ICoreWebView2PermissionRequestedEventArgs* args)
       {
+        if (!*alive) return S_OK;
         COREWEBVIEW2_PERMISSION_KIND resource = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
         failedAndLog(args->get_PermissionKind(&resource));
 
-        if (resource == COREWEBVIEW2_PERMISSION_KIND_CAMERA ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY ||
-            resource == COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS) {
+        wil::unique_cotaskmem_string permUri;
+        std::string permUrl = SUCCEEDED(args->get_Uri(&permUri)) && permUri ? wide_to_utf8(permUri.get()) : "";
+        const bool isTrustedOrigin = isTrustedPortalOrigin(permUrl, settings && settings->isInspectable);
+
+        if (isTrustedOrigin &&
+            (resource == COREWEBVIEW2_PERMISSION_KIND_CAMERA ||
+             resource == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE ||
+             resource == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY)) {
           failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
           wil::com_ptr<ICoreWebView2PermissionRequestedEventArgs2> args2;
           if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args2))) && args2) {
@@ -880,18 +1133,21 @@ namespace flutter_inappwebview_plugin
           return S_OK;
         }
 
+        if (!isTrustedOrigin) {
+          failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
+          return S_OK;
+        }
+
         wil::com_ptr<ICoreWebView2Deferral> deferral;
         if (channelDelegate && succeededOrLog(args->GetDeferral(&deferral))) {
-          wil::unique_cotaskmem_string uri;
-          std::string url = SUCCEEDED(args->get_Uri(&uri)) ? wide_to_utf8(uri.get()) : "";
-
           auto callback = std::make_unique<WebViewChannelDelegate::PermissionRequestCallback>();
-          auto defaultBehaviour = [this, deferral, args](const std::optional<const std::shared_ptr<PermissionResponse>> permissionResponse)
+          auto defaultBehaviour = [deferral, args](const std::optional<const std::shared_ptr<PermissionResponse>> permissionResponse)
             {
-              failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
+              // Fail closed (DENY) on channel error or null response.
+              failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
               failedLog(deferral->Complete());
             };
-          callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<PermissionResponse> permissionResponse)
+          callback->nonNullSuccess = [deferral, args](const std::shared_ptr<PermissionResponse> permissionResponse)
             {
               auto action = permissionResponse->action;
               if (action.has_value()) {
@@ -912,26 +1168,27 @@ namespace flutter_inappwebview_plugin
               return true;
             };
           callback->defaultBehaviour = defaultBehaviour;
-          callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+          callback->error = [defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
             {
               debugLog(error_code + ", " + error_message);
               defaultBehaviour(std::nullopt);
             };
-          channelDelegate->onPermissionRequest(url, { resource }, std::move(callback));
+          channelDelegate->onPermissionRequest(permUrl, { resource }, std::move(callback));
         }
         else {
-          failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_ALLOW));
+          failedLog(args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY));
         }
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &permissionRequestedToken_));
 
     // JS alert()/confirm()/prompt()/beforeunload -> Dart onJsAlert/onJsConfirm/onJsPrompt.
     // Without this, WebView2 draws its own dialog that cannot be clicked in texture mode and blocks
     // the page's JS thread forever (e.g. the "finish test" flow never continues).
     failedLog(webView->add_ScriptDialogOpening(Callback<ICoreWebView2ScriptDialogOpeningEventHandler>(
-      [this](ICoreWebView2* sender, ICoreWebView2ScriptDialogOpeningEventArgs* rawArgs)
+      [this, alive](ICoreWebView2* sender, ICoreWebView2ScriptDialogOpeningEventArgs* rawArgs)
       {
+        if (!*alive) return S_OK;
         wil::com_ptr<ICoreWebView2ScriptDialogOpeningEventArgs> args = rawArgs;
         COREWEBVIEW2_SCRIPT_DIALOG_KIND kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT;
         failedLog(args->get_Kind(&kind));
@@ -1008,13 +1265,14 @@ namespace flutter_inappwebview_plugin
         channelDelegate->onJsDialog(methodName, url, msg, defaultValue, std::move(callback));
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &scriptDialogToken_));
 
-    // Renderer / browser process crash leaves a permanently blank (dark) texture with no event in Dart.
+    // Renderer / browser process crash leaves a permanently blank (dark) surface with no event in Dart.
     // Forward it so the app can rebuild the WebView instead of staying dark until a manual restart.
     failedLog(webView->add_ProcessFailed(Callback<ICoreWebView2ProcessFailedEventHandler>(
-      [this](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args)
+      [this, alive](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args)
       {
+        if (!*alive) return S_OK;
         COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED;
         failedLog(args->get_ProcessFailedKind(&kind));
         debugLog("WebView2 ProcessFailed kind=" + std::to_string(static_cast<int>(kind)));
@@ -1026,114 +1284,78 @@ namespace flutter_inappwebview_plugin
         }
         return S_OK;
       }
-    ).Get(), nullptr));
+    ).Get(), &processFailedToken_));
 
-    failedLog(webView->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
-    failedLog(webView->add_WebResourceRequested(
-      Callback<ICoreWebView2WebResourceRequestedEventHandler>(
-        [this](
-          ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args)
-        {
-          wil::com_ptr<ICoreWebView2Deferral> deferral;
-          wil::com_ptr<ICoreWebView2WebResourceRequest> webResourceRequest;
-          if (channelDelegate && succeededOrLog(args->get_Request(&webResourceRequest)) && succeededOrLog(args->GetDeferral(&deferral))) {
-            auto request = std::make_shared<WebResourceRequest>(webResourceRequest);
-
-            // The add_WebResourceRequested event is by default raised for file, http, and https URI schemes.
-            // This is also raised for registered custom URI schemes.
-            // https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2?view=webview2-1.0.2792.45#add_webresourcerequested
-            auto url = request->url.has_value() ? request->url.value() : "";
-            auto isCustomScheme = !url.empty() && !starts_with(url, std::string{ "file://" }) && !starts_with(url, std::string{ "http://" }) && !starts_with(url, std::string{ "https://" });
-
-            auto onLoadResourceWithCustomSchemeCallback = [this, deferral, request, args]()
-              {
-                if (channelDelegate) {
-                  auto callback = std::make_unique<WebViewChannelDelegate::LoadResourceWithCustomSchemeCallback>();
-                  auto defaultBehaviour = [this, deferral, args](const std::optional<std::shared_ptr<CustomSchemeResponse>> response)
-                    {
-                      failedLog(deferral->Complete());
-                    };
-                  callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<CustomSchemeResponse> response)
-                    {
-                      args->put_Response(response->toWebView2Response(webViewEnv));
-                      failedLog(deferral->Complete());
-                      return false;
-                    };
-                  callback->defaultBehaviour = defaultBehaviour;
-                  callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
-                    {
-                      debugLog(error_code + ", " + error_message);
-                      defaultBehaviour(std::nullopt);
-                    };
-                  channelDelegate->onLoadResourceWithCustomScheme(request, std::move(callback));
-                }
-                else {
-                  failedLog(deferral->Complete());
-                }
-              };
-
-            if (settings->useShouldInterceptRequest) {
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+    // NEVER register AddWebResourceRequestedFilter(L"*", ALL) unconditionally! Doing so pauses
+    // EVERY image/CSS/JS/font/XHR/WebRTC request in Chromium Network Service for two COM IPC
+    // round-trips + 15-header map allocations on the UI thread even when useShouldInterceptRequest=false.
+    if (settings && settings->useShouldInterceptRequest) {
+      failedLog(webView->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
+      failedLog(webView->add_WebResourceRequested(
+        Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+          [this, alive](
+            ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args)
+          {
+            if (!*alive) return S_OK;
+            wil::com_ptr<ICoreWebView2Deferral> deferral;
+            wil::com_ptr<ICoreWebView2WebResourceRequest> webResourceRequest;
+            if (channelDelegate && succeededOrLog(args->get_Request(&webResourceRequest)) && succeededOrLog(args->GetDeferral(&deferral))) {
+              auto request = std::make_shared<WebResourceRequest>(webResourceRequest);
               auto callback = std::make_unique<WebViewChannelDelegate::ShouldInterceptRequestCallback>();
-              auto defaultBehaviour = [this, deferral, args](const std::optional<std::shared_ptr<WebResourceResponse>> response)
+              wil::com_ptr<ICoreWebView2WebResourceRequestedEventArgs> argsRef(args);
+              auto defaultBehaviour = [deferral](const std::optional<std::shared_ptr<WebResourceResponse>> response)
                 {
                   failedLog(deferral->Complete());
                 };
-              callback->nonNullSuccess = [this, deferral, args](const std::shared_ptr<WebResourceResponse> response)
+              callback->nonNullSuccess = [this, alive, deferral, argsRef](const std::shared_ptr<WebResourceResponse> response)
                 {
-                  args->put_Response(response->toWebView2Response(webViewEnv));
+                  if (*alive && webViewEnv) {
+                    argsRef->put_Response(response->toWebView2Response(webViewEnv));
+                  }
                   failedLog(deferral->Complete());
                   return false;
                 };
-              callback->nullSuccess = [this, deferral, args, isCustomScheme, onLoadResourceWithCustomSchemeCallback]()
+              callback->nullSuccess = [deferral]()
                 {
-                  if (isCustomScheme) {
-                    onLoadResourceWithCustomSchemeCallback();
-                  }
-                  else {
-                    failedLog(deferral->Complete());
-                  }
+                  failedLog(deferral->Complete());
                   return false;
                 };
               callback->defaultBehaviour = defaultBehaviour;
-              callback->error = [this, defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
+              callback->error = [defaultBehaviour](const std::string& error_code, const std::string& error_message, const flutter::EncodableValue* error_details)
                 {
                   debugLog(error_code + ", " + error_message);
                   defaultBehaviour(std::nullopt);
                 };
               channelDelegate->shouldInterceptRequest(request, std::move(callback));
             }
-            else if (isCustomScheme) {
-              onLoadResourceWithCustomSchemeCallback();
-            }
-            else {
-              failedLog(deferral->Complete());
-            }
+            return S_OK;
           }
-          return S_OK;
-        }
-      ).Get(), nullptr));
+        ).Get(), &webResourceToken_));
+    }
 
     wil::com_ptr<ICoreWebView2_2> webView2;
     if (SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView2)))) {
       failedLog(webView2->add_DOMContentLoaded(
         Callback<ICoreWebView2DOMContentLoadedEventHandler>(
-          [this](ICoreWebView2* sender, ICoreWebView2DOMContentLoadedEventArgs* args)
+          [this, alive](ICoreWebView2* sender, ICoreWebView2DOMContentLoadedEventArgs* args)
           {
+            if (!*alive) return S_OK;
             if (channelDelegate) {
               channelDelegate->onProgressChanged(66);
             }
             return S_OK;
           }
-        ).Get(), nullptr));
+        ).Get(), &domContentLoadedToken_));
     }
 
     wil::com_ptr<ICoreWebView2_4> webView4;
     if (SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView4))) && webView4) {
       failedLog(webView4->add_DownloadStarting(
         Callback<ICoreWebView2DownloadStartingEventHandler>(
-          [this](ICoreWebView2* sender, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT
+          [this, alive](ICoreWebView2* sender, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT
           {
-            if (!settings || !settings->useOnDownloadStart || !channelDelegate) {
+            if (!*alive || !settings || !settings->useOnDownloadStart || !channelDelegate) {
               return S_OK;
             }
             wil::com_ptr<ICoreWebView2DownloadOperation> downloadOp;
@@ -1192,21 +1414,147 @@ namespace flutter_inappwebview_plugin
               suggestedFilename);
             return S_OK;
           }
-        ).Get(), nullptr));
+        ).Get(), &downloadStartingToken_));
     }
 
-    wil::com_ptr<ICoreWebView2_14> webView14;
-    if (SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView14))) && webView14) {
-      failedLog(webView14->add_ServerCertificateErrorDetected(
-        Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
-          [](ICoreWebView2* /*sender*/, ICoreWebView2ServerCertificateErrorDetectedEventArgs* args) -> HRESULT
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+    // ONLY bypass invalid TLS certificates in inspectable debug/local dev builds!
+    // In Release builds, enforce strict Windows OS TLS certificate chain verification
+    // so a local HKCU MITM proxy cannot hijack https://ara-assessment.com.
+    if (settings && settings->isInspectable) {
+      wil::com_ptr<ICoreWebView2_14> webView14;
+      if (SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView14))) && webView14) {
+        failedLog(webView14->add_ServerCertificateErrorDetected(
+          Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
+            [alive](ICoreWebView2* /*sender*/, ICoreWebView2ServerCertificateErrorDetectedEventArgs* args) -> HRESULT
+            {
+              if (!*alive) return S_OK;
+              if (args) {
+                args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW);
+              }
+              return S_OK;
+            }
+          ).Get(), &certErrorToken_));
+      }
+    }
+
+    if (webViewController) {
+      failedLog(webViewController->add_AcceleratorKeyPressed(
+        Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+          [this, alive](ICoreWebView2Controller* sender, ICoreWebView2AcceleratorKeyPressedEventArgs* args) -> HRESULT
           {
-            if (args) {
-              args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW);
+            if (!*alive) return S_OK;
+            COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+            if (FAILED(args->get_KeyEventKind(&kind))) {
+              return S_OK;
+            }
+            if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) {
+              return S_OK;
+            }
+
+            UINT key = 0;
+            if (FAILED(args->get_VirtualKey(&key))) {
+              return S_OK;
+            }
+
+            const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            const bool alt = (::GetKeyState(VK_MENU) & 0x8000) != 0;
+
+            // Dedicated PIN-gated supervisor shortcut (Ctrl+Shift+Alt+F12) routed to runner window.
+            if (key == VK_F12 && ctrl && shift && alt) {
+              HWND parentHwnd = nullptr;
+              if (SUCCEEDED(sender->get_ParentWindow(&parentHwnd)) && parentHwnd) {
+                HWND topLevel = ::GetAncestor(parentHwnd, GA_ROOT);
+                if (topLevel) {
+                  ::PostMessageW(topLevel, WM_APP + 0x102, 0, 0);
+                }
+              }
+              args->put_Handled(TRUE);
+              return S_OK;
+            }
+
+            // Allow explicit page reload via F5 or Ctrl+R (without Alt)
+            if ((key == VK_F5 && !alt) || (ctrl && !alt && !shift && key == 'R')) {
+              reload();
+              args->put_Handled(TRUE);
+              return S_OK;
+            }
+
+            // Block dangerous browser shortcuts when not in inspectable debug mode
+            if (!settings || !settings->isInspectable) {
+              const bool isNavBackForward = alt && (key == VK_LEFT || key == VK_RIGHT);
+              const bool isBlockedFunctionKey = (key == VK_F12 || key == VK_F3 || key == VK_F7 || key == VK_BROWSER_BACK || key == VK_BROWSER_FORWARD);
+              const bool isBlockedCtrlKey = ctrl && !alt && (
+                key == 'O' || key == 'P' || key == 'S' || key == 'U' ||
+                key == 'J' || key == 'H' || key == 'N' || key == 'T' ||
+                key == 'W' || key == 'G' ||
+                (shift && (key == 'I' || key == 'J' || key == 'C')));
+              if (isNavBackForward || isBlockedFunctionKey || isBlockedCtrlKey) {
+                args->put_Handled(TRUE);
+                return S_OK;
+              }
             }
             return S_OK;
           }
-        ).Get(), nullptr));
+        ).Get(), &acceleratorKeyToken_));
+    }
+
+    // Filter right-click context menu in release/locked mode: keep ONLY standard text editing
+    // commands (cut/copy/paste/selectAll/undo/redo) and strip Inspect, View Source, Save As,
+    // Print, Web Capture, Search Web, and Open Link in New Window.
+    wil::com_ptr<ICoreWebView2_11> webView11;
+    if (SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView11))) && webView11) {
+      failedLog(webView11->add_ContextMenuRequested(
+        Callback<ICoreWebView2ContextMenuRequestedEventHandler>(
+          [this, alive](ICoreWebView2* /*sender*/, ICoreWebView2ContextMenuRequestedEventArgs* args) -> HRESULT
+          {
+            if (!*alive) return S_OK;
+            if (settings && settings->isInspectable && !settings->disableContextMenu) {
+              return S_OK;
+            }
+            wil::com_ptr<ICoreWebView2ContextMenuItemCollection> items;
+            if (FAILED(args->get_MenuItems(&items)) || !items) {
+              args->put_Handled(TRUE);
+              return S_OK;
+            }
+            UINT32 count = 0;
+            if (FAILED(items->get_Count(&count))) {
+              args->put_Handled(TRUE);
+              return S_OK;
+            }
+            for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+              wil::com_ptr<ICoreWebView2ContextMenuItem> item;
+              if (FAILED(items->GetValueAtIndex(static_cast<UINT32>(i), &item)) || !item) {
+                continue;
+              }
+              COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND itemKind = COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND;
+              item->get_Kind(&itemKind);
+              if (itemKind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR) {
+                items->RemoveValueAtIndex(static_cast<UINT32>(i));
+                continue;
+              }
+              wil::unique_cotaskmem_string nameRaw;
+              std::wstring name = (SUCCEEDED(item->get_Name(&nameRaw)) && nameRaw) ? std::wstring(nameRaw.get()) : L"";
+              const bool isAllowedEditCmd =
+                name == L"cut" ||
+                name == L"copy" ||
+                name == L"paste" ||
+                name == L"selectAll" ||
+                name == L"undo" ||
+                name == L"redo";
+              if (!isAllowedEditCmd) {
+                items->RemoveValueAtIndex(static_cast<UINT32>(i));
+              }
+            }
+            UINT32 remaining = 0;
+            if (FAILED(items->get_Count(&remaining)) || remaining == 0) {
+              args->put_Handled(TRUE);
+            }
+            return S_OK;
+          }
+        ).Get(), &contextMenuToken_));
     }
 
     if (userContentController) {
@@ -1479,9 +1827,44 @@ namespace flutter_inappwebview_plugin
       return;
     }
 
+    // Fast path: for default page world, call native ICoreWebView2::ExecuteScript directly
+    // (bypasses CDP Runtime.evaluate JSON serialization/deserialization on every JS call).
+    const bool isPageWorld = !contentWorld || ContentWorld::isPage(contentWorld);
+    if (isPageWorld) {
+      const std::wstring wideSource = utf8_to_wide(source);
+      if (!completionHandler) {
+        failedLog(webView->ExecuteScript(wideSource.c_str(), nullptr));
+        return;
+      }
+      auto alive = alive_;
+      auto hr = webView->ExecuteScript(
+        wideSource.c_str(),
+        Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+          [alive, completionHandler](HRESULT errorCode, LPCWSTR resultObjectAsJson) -> HRESULT
+          {
+            if (!*alive) return S_OK;
+            if (SUCCEEDED(errorCode) && resultObjectAsJson != nullptr) {
+              completionHandler(wide_to_utf8(resultObjectAsJson));
+            } else {
+              completionHandler("null");
+            }
+            return S_OK;
+          }
+        ).Get());
+      if (failedAndLog(hr)) {
+        completionHandler("null");
+      }
+      return;
+    }
+
+    auto alive = alive_;
     userContentController->createContentWorld(contentWorld,
-      [=](const int& contextId)
+      [this, alive, source, completionHandler](const int& contextId)
       {
+        if (!*alive || !webView) {
+          if (completionHandler) completionHandler("null");
+          return;
+        }
         nlohmann::json parameters = {
           {"expression", source},
           { "returnByValue", true }
@@ -1492,21 +1875,24 @@ namespace flutter_inappwebview_plugin
         }
 
         auto hr = webView->CallDevToolsProtocolMethod(L"Runtime.evaluate", utf8_to_wide(parameters.dump()).c_str(), Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
-          [this, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
+          [this, alive, completionHandler](HRESULT errorCode, LPCWSTR returnObjectAsJson)
           {
+            if (!*alive) return S_OK;
             nlohmann::json result;
-            if (succeededOrLog(errorCode)) {
-              nlohmann::json json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson));
-              result = json["result"].contains("value") ? json["result"]["value"] : nlohmann::json{};
-              if (json.contains("exceptionDetails")) {
-                nlohmann::json exceptionDetails = json["exceptionDetails"];
-                auto errorMessage = exceptionDetails.contains("exception") && exceptionDetails["exception"].contains("value")
-                  ? exceptionDetails["exception"]["value"].dump() :
-                  (result["value"].is_null() ? exceptionDetails["text"].get<std::string>() : result["value"].dump());
-                result = nlohmann::json{};
-                debugLog(exceptionDetails.dump());
-                if (channelDelegate) {
-                  channelDelegate->onConsoleMessage(errorMessage, 3);
+            if (succeededOrLog(errorCode) && returnObjectAsJson) {
+              nlohmann::json json = nlohmann::json::parse(wide_to_utf8(returnObjectAsJson), nullptr, false);
+              if (!json.is_discarded() && json.contains("result")) {
+                result = json["result"].contains("value") ? json["result"]["value"] : nlohmann::json{};
+                if (json.contains("exceptionDetails")) {
+                  nlohmann::json exceptionDetails = json["exceptionDetails"];
+                  auto errorMessage = exceptionDetails.contains("exception") && exceptionDetails["exception"].contains("value")
+                    ? exceptionDetails["exception"]["value"].dump() :
+                    (result.contains("value") && !result["value"].is_null() ? result["value"].dump() : exceptionDetails.value("text", std::string("Script exception")));
+                  result = nlohmann::json{};
+                  debugLog(exceptionDetails.dump());
+                  if (channelDelegate) {
+                    channelDelegate->onConsoleMessage(errorMessage, 3);
+                  }
                 }
               }
             }
@@ -1691,10 +2077,15 @@ namespace flutter_inappwebview_plugin
 
       if (fl_map_contains_not_null(newSettingsMap, "isInspectable") && settings->isInspectable != newSettings->isInspectable) {
         webView2Settings->put_AreDevToolsEnabled(newSettings->isInspectable);
+        wil::com_ptr<ICoreWebView2Settings3> webView2Settings3;
+        if (SUCCEEDED(webView2Settings->QueryInterface(IID_PPV_ARGS(&webView2Settings3))) && webView2Settings3) {
+          webView2Settings3->put_AreBrowserAcceleratorKeysEnabled(newSettings->isInspectable ? TRUE : FALSE);
+        }
       }
 
       if (fl_map_contains_not_null(newSettingsMap, "disableContextMenu") && settings->disableContextMenu != newSettings->disableContextMenu) {
-        webView2Settings->put_AreDefaultContextMenusEnabled(!newSettings->disableContextMenu);
+        // Keep default context menus enabled so ContextMenuRequested still filters down to Cut/Copy/Paste.
+        webView2Settings->put_AreDefaultContextMenusEnabled(TRUE);
       }
 
       wil::com_ptr<ICoreWebView2Settings2> webView2Settings2;
@@ -1863,6 +2254,26 @@ namespace flutter_inappwebview_plugin
     ).Get());
     if (failedAndLog(hr) && completionHandler) {
       completionHandler(std::nullopt);
+    }
+  }
+
+  void InAppWebView::setNativeBounds(int width, int height)
+  {
+    if (!webViewController || width <= 0 || height <= 0) {
+      return;
+    }
+    RECT bounds;
+    bounds.left = 0;
+    bounds.top = 0;
+    bounds.right = static_cast<LONG>(width);
+    bounds.bottom = static_cast<LONG>(height);
+    webViewController->put_Bounds(bounds);
+  }
+
+  void InAppWebView::notifyParentWindowPositionChanged() const
+  {
+    if (webViewController) {
+      webViewController->NotifyParentWindowPositionChanged();
     }
   }
 
@@ -2133,10 +2544,55 @@ namespace flutter_inappwebview_plugin
   InAppWebView::~InAppWebView()
   {
     debugLog("dealloc InAppWebView");
-    userContentController = nullptr;
+    if (alive_) {
+      *alive_ = false;
+    }
     if (webView) {
+      if (navStartingToken_.value != 0) webView->remove_NavigationStarting(navStartingToken_);
+      if (frameNavStartingToken_.value != 0) webView->remove_FrameNavigationStarting(frameNavStartingToken_);
+      if (contentLoadingToken_.value != 0) webView->remove_ContentLoading(contentLoadingToken_);
+      if (navCompletedToken_.value != 0) webView->remove_NavigationCompleted(navCompletedToken_);
+      if (docTitleToken_.value != 0) webView->remove_DocumentTitleChanged(docTitleToken_);
+      if (historyChangedToken_.value != 0) webView->remove_HistoryChanged(historyChangedToken_);
+      if (webMessageToken_.value != 0) webView->remove_WebMessageReceived(webMessageToken_);
+      if (newWindowToken_.value != 0) webView->remove_NewWindowRequested(newWindowToken_);
+      if (windowCloseToken_.value != 0) webView->remove_WindowCloseRequested(windowCloseToken_);
+      if (permissionRequestedToken_.value != 0) webView->remove_PermissionRequested(permissionRequestedToken_);
+      if (scriptDialogToken_.value != 0) webView->remove_ScriptDialogOpening(scriptDialogToken_);
+      if (processFailedToken_.value != 0) webView->remove_ProcessFailed(processFailedToken_);
+      if (webResourceToken_.value != 0) webView->remove_WebResourceRequested(webResourceToken_);
+      wil::com_ptr<ICoreWebView2_2> webView2;
+      if (domContentLoadedToken_.value != 0 && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView2))) && webView2) {
+        webView2->remove_DOMContentLoaded(domContentLoadedToken_);
+      }
+      wil::com_ptr<ICoreWebView2_4> webView4;
+      if (downloadStartingToken_.value != 0 && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView4))) && webView4) {
+        webView4->remove_DownloadStarting(downloadStartingToken_);
+      }
+      wil::com_ptr<ICoreWebView2_11> webView11;
+      if (contextMenuToken_.value != 0 && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView11))) && webView11) {
+        webView11->remove_ContextMenuRequested(contextMenuToken_);
+      }
+      wil::com_ptr<ICoreWebView2_14> webView14;
+      if (certErrorToken_.value != 0 && SUCCEEDED(webView->QueryInterface(IID_PPV_ARGS(&webView14))) && webView14) {
+        webView14->remove_ServerCertificateErrorDetected(certErrorToken_);
+      }
+      if (consoleMessageReceiver_ && consoleApiToken_.value != 0) {
+        consoleMessageReceiver_->remove_DevToolsProtocolEventReceived(consoleApiToken_);
+      }
+      consoleMessageReceiver_ = nullptr;
+      for (auto& entry : devToolsProtocolEventListener_) {
+        if (entry.second.first && entry.second.second.value != 0) {
+          entry.second.first->remove_DevToolsProtocolEventReceived(entry.second.second);
+        }
+      }
+      devToolsProtocolEventListener_.clear();
       failedLog(webView->Stop());
     }
+    if (webViewController && acceleratorKeyToken_.value != 0) {
+      webViewController->remove_AcceleratorKeyPressed(acceleratorKeyToken_);
+    }
+    userContentController = nullptr;
     HWND parentWindow = nullptr;
     if (webViewCompositionController && webViewController && succeededOrLog(webViewController->get_ParentWindow(&parentWindow))) {
       // if it's an InAppWebView (so webViewCompositionController will be not a nullptr!),

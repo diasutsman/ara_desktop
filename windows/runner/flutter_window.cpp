@@ -124,6 +124,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
 
+  // Handle async worker & WebView2 accelerator WM_APP messages on the main UI thread
+  LRESULT appMsgResult = 0;
+  if (HandleKioskAppMessage(hwnd, message, wparam, lparam, &appMsgResult)) {
+    return appMsgResult;
+  }
+
   // Handle Native Win32 MenuBar Dark Theme Rendering
   LRESULT menuResult = 0;
   if (HandleNativeMenuBarMessage(hwnd, message, wparam, lparam, &menuResult)) {

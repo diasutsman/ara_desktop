@@ -21,9 +21,10 @@ Use this skill when onboarding, debugging, optimizing, or releasing `ara_desktop
 - `lib/services/assessment_detector.dart`: Injected JS bridge (`AT_DOCUMENT_START`) with diffed `localStorage`, debounced `MutationObserver`, `document.hidden` skip, URL/DOM exam detection, and Office click interception.
 - `lib/services/webview_environment_service.dart`: Default Windows WebView2 environment creation (`%LOCALAPPDATA%\ARA Assessment\WebView2Data`).
 - `lib/services/office_launcher_service.dart` & `office_document_service.dart`: Windows `shellOpen` / macOS / mobile Office app & document launching.
-- `lib/services/file_logger.dart`: Daily desktop file logger (`%LOCALAPPDATA%\ARA Assessment\logs\ara_YYYY-MM-DD.log`, 7-day retention, dirty-only 5s flush, 5 MB daily cap).
-- `packages/flutter_inappwebview_windows/`: Vendored Windows WebView2 plugin (SSE2 RGBA->BGRA swizzle, `frame_dirty_` check, 60 FPS cap, CDP `Fetch`/`Network` gating, localized cursor `ValueNotifier`, 16ms hover coalescing).
-- `windows/runner/`: Native C++ runner (`flutter_window.cpp` hosts `ara_desktop/kiosk_hook` MethodChannel, keyboard hook, camera registry helper, `shellOpen`, WDA_EXCLUDEFROMCAPTURE).
+- `lib/services/supervisor_auth_service.dart`: Release-hardened supervisor PIN gate (compile-time PBKDF2-HMAC-SHA256 via `--dart-define=ARA_SUPERVISOR_PIN_HASH`, `Isolate.run` offload, monotonic exponential lockout, fail-closed disabled panel when unprovisioned).
+- `lib/services/file_logger.dart`: Daily desktop file logger (`%LOCALAPPDATA%\ARA Assessment\logs\ara_YYYY-MM-DD.log`, 7-day retention, on-demand one-shot flush, 5 MB daily cap, skips `debugPrintThrottled` in Release).
+- `packages/flutter_inappwebview_windows/`: Vendored Windows WebView2 plugin (Direct Native Child HWND `FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON`, gated `WebResourceRequested`/CDP, native `ExecuteScript`, strict HTTPS/scheme allowlist, COM lockdown, C++ console filtering, full 19-token cleanup).
+- `windows/runner/`: Native C++ runner (`main.cpp` DLL search hardening, single-instance mutex, env/HKCU WebView2 scrubbing, `SHGetKnownFolderPath` data pinning; `kiosk_hook.cpp` keyboard hook, async UIPI takeover, off-UI-thread `shellOpen`/camera threads, native dark `TrackPopupMenuEx`, WDA_EXCLUDEFROMCAPTURE).
 - `macos/Runner/MainFlutterWindow.swift`: macOS kiosk MethodChannel, screen capture protection, Office switching.
 - `ARA_Assessment.seb`: Official Safe Exam Browser XML plist profile synced with `https://ara-assessment.com/assess` + Word/PowerPoint allowlist (Windows & macOS).
 
@@ -31,11 +32,15 @@ Use this skill when onboarding, debugging, optimizing, or releasing `ara_desktop
 
 ## 2. Critical Historical Invariants (Never Break)
 
-1. **Windows WebView2 Compatibility (`v1.0.5`–`v1.0.7`)**:
-   - Keep `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK ON` and NO `/arch:AVX2` flag in `packages/flutter_inappwebview_windows/windows/CMakeLists.txt` (prevents hybrid Intel+NVIDIA Optimus blank screens and non-AVX2 Celeron crashes).
-   - Keep `useShouldOverrideUrlLoading: false` on Windows (`!_isWindows`) so CDP `Fetch.requestPaused` never deadlocks initial navigation.
-   - Use `WebViewEnvironment.create(settings: WebViewEnvironmentSettings(userDataFolder: ...))` without slow extra Chromium flags that stall initialization.
-2. **Visual UI Parity**:
+1. **Windows WebView2 Direct Native Child HWND & Performance (`v1.0.8+`)**:
+   - Keep `FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON` (and `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK OFF`) in `packages/flutter_inappwebview_windows/windows/CMakeLists.txt` — eliminates CPU pixel copy across Optimus laptops, VMs (WARP), RDP, and live webcam previews.
+   - Keep `useShouldOverrideUrlLoading: false` and `useShouldInterceptRequest: false` on Windows so WebView2 never stalls on CDP `Fetch.requestPaused` or per-resource `WebResourceRequested` deferrals.
+   - Keep default WebView2 environment pinned in `windows/runner/main.cpp` via `SHGetKnownFolderPath` (`WEBVIEW2_USER_DATA_FOLDER`); mount `InAppWebView` on Frame 1.
+2. **Release Security Hardening (NON-NEGOTIABLE)**:
+   - NEVER re-add `.env` to `pubspec.yaml` assets or read `.env` / enable dev/bypass/local mutators in `kReleaseMode`.
+   - Supervisor panel in Release MUST stay strictly gated behind `Ctrl+Shift+Alt+F12` + compile-time PBKDF2-HMAC-SHA256 PIN (disabled when unprovisioned; zero dev/bypass/normal-unlock buttons; never open on double-click or `Ctrl+F12`/`Alt+F12`).
+   - Keep strict HTTPS-only `ara-assessment.com` allowlist, strict TLS validation (`CANCEL` untrusted certs in Release), drive-root anchored `isTrustedWhitelistedExecutablePath()` across all `_essayWhitelist` binaries, and HKCU/env WebView2 override scrubbing in `main.cpp`.
+3. **Visual UI Parity**:
    - Never alter visible chrome colors (`#2B2B2B`, `#1E1E2E`, `#00AEF0`, `#00E5FF`), top-bar heights (`30px` desktop, `44px` mobile), labels (`Utilities`, `Refresh`, `Force Kamera`, `MODE UJIAN AKTIF`), or dialog structures without explicit user approval.
-3. **Chronological Ledger**:
+4. **Chronological Ledger**:
    - Read [chronological-bugfix-and-commit-ledger.md](references/chronological-bugfix-and-commit-ledger.md) before modifying sensitive native or WebView subsystems.

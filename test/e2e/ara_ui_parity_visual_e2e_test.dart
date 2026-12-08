@@ -1,6 +1,7 @@
 import 'package:ara_desktop/services/kiosk_security_service.dart';
 import 'package:ara_desktop/ui/webview_screen.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../helpers/ara_visual_e2e_recorder.dart';
@@ -9,7 +10,35 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('window_manager'),
+      (MethodCall methodCall) async => true,
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('ara_desktop/kiosk_hook'),
+      (MethodCall methodCall) async {
+        if (methodCall.method == 'forceCameraAccess') {
+          return <String, dynamic>{
+            'hkcuAllowed': true,
+            'hklmBlocked': false,
+            'hklmConsentBlocked': false,
+            'groupPolicyBlocked': false,
+            'uacCancelled': false,
+            'timedOut': false,
+            'subkeysUpdated': 0,
+          };
+        }
+        return true;
+      },
+    );
     await AraVisualE2eRecorder.loadRealFonts();
+  });
+
+  tearDownAll(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('window_manager'), null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('ara_desktop/kiosk_hook'), null);
   });
 
   testWidgets(
@@ -263,7 +292,8 @@ void main() {
       kiosk.securityAlertNotifier.value = null;
       await tester.pump();
 
-      // STEP 4: Open Supervisor Dialog via double-tap on MODE UJIAN AKTIF badge
+      // STEP 4: Verify MODE UJIAN AKTIF badge is hardened (double-tap MUST NOT open any supervisor panel)
+      // and verify Force Kamera opens cleanly & non-blockingly.
       final badgeFinder = find.text('MODE UJIAN AKTIF');
       final badgeCenter = tester.getCenter(badgeFinder);
       await robot.glidePointerTo(badgeCenter);
@@ -272,21 +302,30 @@ void main() {
       await tester.tap(badgeFinder);
       await tester.pumpAndSettle();
 
-      expect(find.text('Panel Pengawas / Debugger'), findsOneWidget);
-      expect(find.text('Mode: UJIAN (EXAM)'), findsOneWidget);
+      expect(find.text('Panel Pengawas / Debugger'), findsNothing);
+      expect(find.text('Autentikasi Pengawas'), findsNothing);
 
       await robot.setStep(
-        'ARA Assessment E2E — Step 4/5: Supervisor Panel Dialog',
-        'Verified Panel Pengawas / Debugger opens cleanly via MODE UJIAN AKTIF double-tap',
-        checkpointName: '05_supervisor_dialog',
+        'ARA Assessment E2E — Step 4/5: Hardened Exam Badge & Force Kamera',
+        'Double-tapping MODE UJIAN AKTIF opened NO panel; verifying non-blocking Force Kamera modal',
+        color: const Color(0xFF0F766E),
       );
 
       await robot.glideAndTap(
-        find.text('Tutup'),
-        label: 'Close Supervisor Dialog',
+        find.text('Force Kamera'),
+        label: 'Open Force Kamera Dialog',
+        checkpointName: '05_force_kamera_and_hardened_badge',
         settle: true,
       );
-      expect(find.text('Panel Pengawas / Debugger'), findsNothing);
+      expect(find.text('Force Kamera & Perbaikan Izin'), findsOneWidget);
+      expect(find.text('Buka Pengaturan Privasi Kamera Windows'), findsNothing);
+
+      await robot.glideAndTap(
+        find.text('Tutup'),
+        label: 'Close Force Kamera Dialog',
+        settle: true,
+      );
+      expect(find.text('Force Kamera & Perbaikan Izin'), findsNothing);
       expect(webViewBuildCount, 1);
 
       // STEP 5: Verify Error Overlay Parity
@@ -298,8 +337,8 @@ void main() {
 
       await robot.finishWithProof(
         'ARA Assessment E2E — Step 5/5: Error Overlay & All Assertions Passed',
-        '100% visual parity verified across all 5 states with zero unnecessary WebView rebuilds',
-        'VERIFIED: Loading Overlay | 30px Desktop Bar | Utilities Menu | Exam Badge + Alert (WebView Builds=1) | Supervisor Dialog | Error Overlay',
+        '100% visual parity verified across all 5 states with hardened badge & zero WebView rebuilds',
+        'VERIFIED: Loading Overlay | 30px Desktop Bar | Utilities Menu | Exam Badge Hardened + Alert (WebView Builds=1) | Force Kamera | Error Overlay',
         checkpointName: '06_error_overlay_final_proof',
       );
     },

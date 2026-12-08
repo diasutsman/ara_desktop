@@ -1,19 +1,25 @@
 #include "../utils/log.h"
 #include "custom_platform_view.h"
 
+#include <algorithm>
+#include <cmath>
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/method_result_functions.h>
 
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
 #ifdef HAVE_FLUTTER_D3D_TEXTURE
 #include "texture_bridge_gpu.h"
 #else
 #include "texture_bridge_fallback.h"
+#endif
 #endif
 
 namespace flutter_inappwebview_plugin
 {
   constexpr auto kErrorInvalidArgs = "invalidArguments";
 
+  constexpr auto kMethodSetBounds = "setBounds";
+  constexpr auto kMethodSetVisible = "setVisible";
   constexpr auto kMethodSetSize = "setSize";
   constexpr auto kMethodSetPosition = "setPosition";
   constexpr auto kMethodSetCursorPos = "setCursorPos";
@@ -25,6 +31,7 @@ namespace flutter_inappwebview_plugin
   constexpr auto kEventType = "type";
   constexpr auto kEventValue = "value";
 
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
   static const std::optional<std::pair<double, double>> GetPointFromArgs(
     const flutter::EncodableValue* args)
   {
@@ -40,6 +47,7 @@ namespace flutter_inappwebview_plugin
     }
     return std::make_pair(*x, *y);
   }
+#endif
 
   static const std::optional<std::tuple<double, double, double>>
     GetPointAndScaleFactorFromArgs(const flutter::EncodableValue* args)
@@ -58,10 +66,104 @@ namespace flutter_inappwebview_plugin
     return std::make_tuple(*x, *y, *z);
   }
 
+#ifdef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
+  CustomPlatformView::CustomPlatformView(flutter::BinaryMessenger* messenger,
+    HWND hwnd,
+    std::shared_ptr<flutter_inappwebview_plugin::InAppWebView> webView,
+    int64_t viewId,
+    bool initiallyVisible)
+    : hwnd_(hwnd),
+      view(std::move(webView)),
+      is_visible_(initiallyVisible),
+      texture_id_(viewId)
+  {
+    const auto method_channel_name = "com.pichillilorenzo/custom_platform_view_" + std::to_string(texture_id_);
+    method_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+        messenger, method_channel_name,
+        &flutter::StandardMethodCodec::GetInstance());
+    method_channel_->SetMethodCallHandler([this](const auto& call, auto result)
+      {
+        HandleMethodCall(call, std::move(result));
+      });
+
+    const auto event_channel_name = "com.pichillilorenzo/custom_platform_view_" + std::to_string(texture_id_) + "_events";
+    event_channel_ =
+      std::make_unique<flutter::EventChannel<flutter::EncodableValue>>(
+        messenger, event_channel_name,
+        &flutter::StandardMethodCodec::GetInstance());
+
+    auto handler = std::make_unique<
+      flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
+        [this](const flutter::EncodableValue* arguments,
+          std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&&
+          events)
+        {
+          event_sink_ = std::move(events);
+          RegisterEventHandlers();
+          return nullptr;
+        },
+        [this](const flutter::EncodableValue* arguments)
+        {
+          event_sink_ = nullptr;
+          return nullptr;
+        });
+
+    event_channel_->SetStreamHandler(std::move(handler));
+  }
+
+  void CustomPlatformView::SetBounds(int x, int y, int width, int height)
+  {
+    const int safe_w = std::max<int>(1, width);
+    const int safe_h = std::max<int>(1, height);
+    const bool changed = !has_bounds_ || x != last_x_ || y != last_y_ || safe_w != last_w_ || safe_h != last_h_;
+    last_x_ = x;
+    last_y_ = y;
+    last_w_ = safe_w;
+    last_h_ = safe_h;
+    has_bounds_ = true;
+
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+      UINT flags = SWP_NOACTIVATE | (is_visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+      if (changed) {
+        ::SetWindowPos(hwnd_, HWND_TOP, x, y, safe_w, safe_h, flags);
+      } else {
+        ::ShowWindow(hwnd_, is_visible_ ? SW_SHOWNA : SW_HIDE);
+      }
+    }
+
+    if (view && changed) {
+      view->setNativeBounds(safe_w, safe_h);
+      view->notifyParentWindowPositionChanged();
+    }
+  }
+
+  void CustomPlatformView::SetVisible(bool visible)
+  {
+    is_visible_ = visible;
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+      if (is_visible_ && has_bounds_) {
+        ::ShowWindow(hwnd_, SW_SHOWNA);
+        if (view) {
+          view->notifyParentWindowPositionChanged();
+        }
+      } else {
+        // Restore Win32 keyboard focus to FLUTTERVIEW before hiding a focused WebView2 HWND
+        // so Flutter modal dialogs (e.g., Supervisor PIN / JS Prompt autofocus) receive typing immediately.
+        HWND focused = ::GetFocus();
+        if (focused != nullptr && (focused == hwnd_ || ::IsChild(hwnd_, focused))) {
+          HWND parent = ::GetParent(hwnd_);
+          if (parent != nullptr && ::IsWindow(parent)) {
+            ::SetFocus(parent);
+          }
+        }
+        ::ShowWindow(hwnd_, SW_HIDE);
+      }
+    }
+  }
+#else
   static const std::string& GetCursorName(const HCURSOR cursor)
   {
-    // The cursor names correspond to the Flutter Engine names:
-    // in shell/platform/windows/flutter_window_win32.cc
     static const std::string kDefaultCursorName = "basic";
     static const std::pair<std::string, const wchar_t*> mappings[] = {
         {"allScroll", IDC_SIZEALL},
@@ -148,9 +250,6 @@ namespace flutter_inappwebview_plugin
     texture_id_ = texture_registrar->RegisterTexture(flutter_texture_.get());
     texture_bridge_->SetOnFrameAvailable(
       [this]() { texture_registrar_->MarkTextureFrameAvailable(texture_id_); });
-    // texture_bridge_->SetOnSurfaceSizeChanged([this](Size size) {
-    //  view->SetSurfaceSize(size.width, size.height);
-    //});
 
     const auto method_channel_name = "com.pichillilorenzo/custom_platform_view_" + std::to_string(texture_id_);
     method_channel_ =
@@ -185,6 +284,7 @@ namespace flutter_inappwebview_plugin
 
     event_channel_->SetStreamHandler(std::move(handler));
   }
+#endif
 
   void CustomPlatformView::UnregisterMethodCallHandler() const
   {
@@ -200,11 +300,22 @@ namespace flutter_inappwebview_plugin
   {
     debugLog("dealloc CustomPlatformView");
     event_sink_ = nullptr;
+    UnregisterMethodCallHandler();
+#ifdef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
+    // Close WebView2 controller BEFORE destroying the child container HWND.
+    view = nullptr;
+    if (hwnd_ && ::IsWindow(hwnd_)) {
+      ::DestroyWindow(hwnd_);
+      hwnd_ = nullptr;
+    }
+#else
     texture_registrar_->UnregisterTexture(texture_id_, nullptr);
+#endif
   }
 
   void CustomPlatformView::RegisterEventHandlers()
   {
+#ifndef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
     if (!view) {
       return;
     }
@@ -225,6 +336,7 @@ namespace flutter_inappwebview_plugin
           { flutter::EncodableValue(kEventValue), name }});
         EmitEvent(event);
       });
+#endif
   }
 
   void CustomPlatformView::HandleMethodCall(
@@ -233,7 +345,81 @@ namespace flutter_inappwebview_plugin
   {
     const auto& method_name = method_call.method_name();
 
-    // setCursorPos: [double x, double y]
+#ifdef FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
+    // setBounds: [double x, double y, double width, double height, double scale_factor]
+    if (method_name.compare(kMethodSetBounds) == 0) {
+      const flutter::EncodableList* list =
+        std::get_if<flutter::EncodableList>(method_call.arguments());
+      if (!list || list->size() != 5) {
+        return result->Error(kErrorInvalidArgs);
+      }
+      const auto x = std::get_if<double>(&(*list)[0]);
+      const auto y = std::get_if<double>(&(*list)[1]);
+      const auto w = std::get_if<double>(&(*list)[2]);
+      const auto h = std::get_if<double>(&(*list)[3]);
+      const auto scale = std::get_if<double>(&(*list)[4]);
+      if (x && y && w && h && scale) {
+        const double safe_scale = *scale > 0.0 ? *scale : 1.0;
+        const int px = static_cast<int>(std::lround(*x * safe_scale));
+        const int py = static_cast<int>(std::lround(*y * safe_scale));
+        const int pw = std::max<int>(1, static_cast<int>(std::lround(*w * safe_scale)));
+        const int ph = std::max<int>(1, static_cast<int>(std::lround(*h * safe_scale)));
+        SetBounds(px, py, pw, ph);
+        return result->Success();
+      }
+      return result->Error(kErrorInvalidArgs);
+    }
+
+    if (method_name.compare(kMethodSetVisible) == 0) {
+      if (const auto visible = std::get_if<bool>(method_call.arguments())) {
+        SetVisible(*visible);
+        return result->Success();
+      }
+      if (const auto map = std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+        auto it = map->find(flutter::EncodableValue("visible"));
+        if (it != map->end() && std::holds_alternative<bool>(it->second)) {
+          SetVisible(std::get<bool>(it->second));
+          return result->Success();
+        }
+      }
+      return result->Error(kErrorInvalidArgs);
+    }
+
+    if (method_name.compare(kMethodSetSize) == 0) {
+      auto size = GetPointAndScaleFactorFromArgs(method_call.arguments());
+      if (size) {
+        const auto [width, height, scale_factor] = size.value();
+        const double safe_scale = scale_factor > 0.0 ? scale_factor : 1.0;
+        const int pw = std::max<int>(1, static_cast<int>(std::lround(width * safe_scale)));
+        const int ph = std::max<int>(1, static_cast<int>(std::lround(height * safe_scale)));
+        SetBounds(last_x_, last_y_, pw, ph);
+        return result->Success();
+      }
+      return result->Error(kErrorInvalidArgs);
+    }
+
+    if (method_name.compare(kMethodSetPosition) == 0) {
+      auto position = GetPointAndScaleFactorFromArgs(method_call.arguments());
+      if (position) {
+        const auto [x, y, scale_factor] = position.value();
+        const double safe_scale = scale_factor > 0.0 ? scale_factor : 1.0;
+        const int px = static_cast<int>(std::lround(x * safe_scale));
+        const int py = static_cast<int>(std::lround(y * safe_scale));
+        SetBounds(px, py, last_w_ > 0 ? last_w_ : 1, last_h_ > 0 ? last_h_ : 1);
+        return result->Success();
+      }
+      return result->Error(kErrorInvalidArgs);
+    }
+
+    // Native HWND handles mouse/pointer/scroll/FPS directly in WebView2 with zero IPC overhead.
+    if (method_name.compare(kMethodSetCursorPos) == 0 ||
+        method_name.compare(kMethodSetPointerUpdate) == 0 ||
+        method_name.compare(kMethodSetPointerButton) == 0 ||
+        method_name.compare(kMethodSetScrollDelta) == 0 ||
+        method_name.compare(kMethodSetFpsLimit) == 0) {
+      return result->Success();
+    }
+#else
     if (method_name.compare(kMethodSetCursorPos) == 0) {
       const auto point = GetPointFromArgs(method_call.arguments());
       if (point && view) {
@@ -243,8 +429,6 @@ namespace flutter_inappwebview_plugin
       return result->Error(kErrorInvalidArgs);
     }
 
-    // setPointerUpdate:
-    // [int pointer, int event, double x, double y, double size, double pressure]
     if (method_name.compare(kMethodSetPointerUpdate) == 0) {
       const flutter::EncodableList* list =
         std::get_if<flutter::EncodableList>(method_call.arguments());
@@ -268,7 +452,6 @@ namespace flutter_inappwebview_plugin
       return result->Error(kErrorInvalidArgs);
     }
 
-    // setScrollDelta: [double dx, double dy]
     if (method_name.compare(kMethodSetScrollDelta) == 0) {
       const auto delta = GetPointFromArgs(method_call.arguments());
       if (delta && view) {
@@ -278,7 +461,6 @@ namespace flutter_inappwebview_plugin
       return result->Error(kErrorInvalidArgs);
     }
 
-    // setPointerButton: {"button": int, "isDown": bool}
     if (method_name.compare(kMethodSetPointerButton) == 0) {
       const auto& map = std::get<flutter::EncodableMap>(*method_call.arguments());
 
@@ -296,7 +478,6 @@ namespace flutter_inappwebview_plugin
       return result->Error(kErrorInvalidArgs);
     }
 
-    // setSize: [double width, double height, double scale_factor]
     if (method_name.compare(kMethodSetSize) == 0) {
       auto size = GetPointAndScaleFactorFromArgs(method_call.arguments());
       if (size && view) {
@@ -332,6 +513,7 @@ namespace flutter_inappwebview_plugin
         return result->Success();
       }
     }
+#endif
 
     result->NotImplemented();
   }

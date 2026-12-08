@@ -95,17 +95,6 @@ list(APPEND PLUGIN_SOURCES
   "types/custom_scheme_registration.h"
   "custom_platform_view/custom_platform_view.cc"
   "custom_platform_view/custom_platform_view.h"
-  "custom_platform_view/texture_bridge.cc"
-  "custom_platform_view/texture_bridge.h"
-  "custom_platform_view/graphics_context.cc"
-  "custom_platform_view/graphics_context.h"
-  "custom_platform_view/util/direct3d11.interop.cc"
-  "custom_platform_view/util/direct3d11.interop.h"
-  "custom_platform_view/util/rohelper.cc"
-  "custom_platform_view/util/rohelper.h"
-  "custom_platform_view/util/string_converter.cc"
-  "custom_platform_view/util/string_converter.h"
-  "custom_platform_view/util/swizzle.h"
   "plugin_scripts_js/plugin_scripts_util.h"
   "plugin_scripts_js/javascript_bridge_js.cpp"
   "plugin_scripts_js/javascript_bridge_js.h"
@@ -153,29 +142,52 @@ add_library(${PLUGIN_NAME} SHARED
   ${PLUGIN_SOURCES}
 )
 
-# Force CPU-safe PixelBufferTexture fallback to eliminate cross-GPU DXGI shared-handle
-# blank (#2B2B2B) screens on hybrid Intel+NVIDIA / Intel+AMD Optimus laptops and WARP drivers.
-set(FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK ON)
+# IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+# Direct Native Child HWND Hosting (CreateCoreWebView2Controller) lets WebView2 composite
+# straight into the app's window via DWM/DirectComposition with ZERO Windows.Graphics.Capture,
+# ZERO cross-GPU DXGI shared handles (fixes Intel+NVIDIA Optimus blank screens permanently),
+# ZERO CPU pixel swizzle, and native performance on GPU-less VMs, Windows Server, RDP, and
+# live WebRTC webcam previews.
+set(FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON)
 
-if(NOT FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK)
-  message(STATUS "Building with D3D texture support.")
+if(FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND)
+  message(STATUS "Building with Direct Native Child HWND WebView2 hosting (zero capture/copy overhead).")
   target_compile_definitions("${PLUGIN_NAME}" PRIVATE
-    HAVE_FLUTTER_D3D_TEXTURE
-  )
-  target_sources("${PLUGIN_NAME}" PRIVATE
-    "custom_platform_view/texture_bridge_gpu.cc"
-    "custom_platform_view/texture_bridge_gpu.h"
+    FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND
   )
 else()
-  message(STATUS "Building with fallback PixelBuffer texture.")
   target_sources("${PLUGIN_NAME}" PRIVATE
-    "custom_platform_view/texture_bridge_fallback.cc"
-    "custom_platform_view/texture_bridge_fallback.h"
-    "custom_platform_view/util/cpuid/cpuinfo.cc"
-    "custom_platform_view/util/cpuid/cpuinfo.h"
+    "custom_platform_view/texture_bridge.cc"
+    "custom_platform_view/texture_bridge.h"
+    "custom_platform_view/graphics_context.cc"
+    "custom_platform_view/graphics_context.h"
+    "custom_platform_view/util/direct3d11.interop.cc"
+    "custom_platform_view/util/direct3d11.interop.h"
+    "custom_platform_view/util/rohelper.cc"
+    "custom_platform_view/util/rohelper.h"
+    "custom_platform_view/util/string_converter.cc"
+    "custom_platform_view/util/string_converter.h"
+    "custom_platform_view/util/swizzle.h"
   )
-  # NOTE: Do NOT pass /arch:AVX2 — older Celeron/Pentium/Athlon exam laptops lack AVX2
-  # and crash with STATUS_ILLEGAL_INSTRUCTION. swizzle.h automatically falls back safely.
+  set(FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK ON)
+  if(NOT FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK)
+    message(STATUS "Building with D3D texture support.")
+    target_compile_definitions("${PLUGIN_NAME}" PRIVATE
+      HAVE_FLUTTER_D3D_TEXTURE
+    )
+    target_sources("${PLUGIN_NAME}" PRIVATE
+      "custom_platform_view/texture_bridge_gpu.cc"
+      "custom_platform_view/texture_bridge_gpu.h"
+    )
+  else()
+    message(STATUS "Building with fallback PixelBuffer texture.")
+    target_sources("${PLUGIN_NAME}" PRIVATE
+      "custom_platform_view/texture_bridge_fallback.cc"
+      "custom_platform_view/texture_bridge_fallback.h"
+      "custom_platform_view/util/cpuid/cpuinfo.cc"
+      "custom_platform_view/util/cpuid/cpuinfo.h"
+    )
+  endif()
 endif()
 
 # Apply a standard set of build settings that are configured in the
@@ -191,6 +203,7 @@ function(FLUTTER_INAPPWEBVIEW_WINDOWS_APPLY_STANDARD_SETTINGS TARGET)
   target_compile_options(${TARGET} PRIVATE /W4 /wd"4100")
   target_compile_options(${TARGET} PRIVATE /EHsc)
   target_compile_definitions(${TARGET} PRIVATE "_HAS_EXCEPTIONS=0")
+  target_compile_definitions(${TARGET} PRIVATE "NOMINMAX")
   target_compile_definitions(${TARGET} PRIVATE "$<$<CONFIG:Debug>:_DEBUG>")
 endfunction()
 flutter_inappwebview_windows_apply_standard_settings(${PLUGIN_NAME})

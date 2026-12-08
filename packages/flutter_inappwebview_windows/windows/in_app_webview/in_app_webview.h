@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <WebView2.h>
+#include <unordered_set>
 #include <wil/com.h>
 #include <windows.ui.composition.desktop.h>
 #include <windows.ui.composition.h>
@@ -123,6 +124,8 @@ namespace flutter_inappwebview_plugin
     }
     void setSurfaceSize(size_t width, size_t height, float scale_factor);
     void setPosition(size_t x, size_t y, float scale_factor);
+    void setNativeBounds(int width, int height);
+    void notifyParentWindowPositionChanged() const;
     void setCursorPos(double x, double y);
     void setPointerUpdate(int32_t pointer, InAppWebViewPointerEventKind eventKind,
       double x, double y, double size, double pressure);
@@ -196,7 +199,29 @@ namespace flutter_inappwebview_plugin
     std::shared_ptr<NavigationAction> lastNavigationAction_;
     bool isLoading_ = false;
     std::string pageFrameId_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+    std::unordered_set<std::string> grantedPermissionOrigins_ = {};
     std::map<std::string, std::pair<wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver>, EventRegistrationToken>> devToolsProtocolEventListener_ = {};
+    wil::com_ptr<ICoreWebView2DevToolsProtocolEventReceiver> consoleMessageReceiver_;
+    EventRegistrationToken consoleApiToken_{};
+    EventRegistrationToken navStartingToken_{};
+    EventRegistrationToken frameNavStartingToken_{};
+    EventRegistrationToken contentLoadingToken_{};
+    EventRegistrationToken navCompletedToken_{};
+    EventRegistrationToken docTitleToken_{};
+    EventRegistrationToken historyChangedToken_{};
+    EventRegistrationToken webMessageToken_{};
+    EventRegistrationToken newWindowToken_{};
+    EventRegistrationToken windowCloseToken_{};
+    EventRegistrationToken permissionRequestedToken_{};
+    EventRegistrationToken scriptDialogToken_{};
+    EventRegistrationToken processFailedToken_{};
+    EventRegistrationToken webResourceToken_{};
+    EventRegistrationToken domContentLoadedToken_{};
+    EventRegistrationToken downloadStartingToken_{};
+    EventRegistrationToken certErrorToken_{};
+    EventRegistrationToken acceleratorKeyToken_{};
+    EventRegistrationToken contextMenuToken_{};
 
     void registerEventHandlers();
     void registerSurfaceEventHandlers();

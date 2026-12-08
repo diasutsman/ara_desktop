@@ -15,6 +15,7 @@ import '../services/assessment_detector.dart';
 import '../services/kiosk_security_service.dart';
 import '../services/office_document_service.dart';
 import '../services/office_launcher_service.dart';
+import '../services/supervisor_auth_service.dart';
 import '../services/webview_environment_service.dart';
 
 class WebViewScreen extends StatefulWidget {
@@ -80,17 +81,29 @@ class WebViewScreen extends StatefulWidget {
 
 class _WebViewScreenState extends State<WebViewScreen> with WindowListener, WidgetsBindingObserver {
   static const String kHardcodedProductionUrl = 'https://ara-assessment.com/assess';
+  static const MethodChannel _windowsWebViewManagerChannel =
+      MethodChannel('com.pichillilorenzo/flutter_inappwebview_manager');
 
   InAppWebViewController? _webViewController;
+  int? _mainWebViewId;
+  final List<int> _popupViewIds = <int>[];
+  int _modalOverlayDepth = 0;
+  int _popupDialogDepth = 0;
+  String? _lastNativeVisibilityState;
   WebViewEnvironment? _webViewEnvironment;
-  bool _isWebViewEnvReady = false;
+  bool _isWebViewEnvReady = true;
   int _webViewRebuildKey = 0;
   String? _preferredCameraDeviceId;
   final KioskSecurityService _kioskService = KioskSecurityService();
   final AssessmentDetector _detector = AssessmentDetector();
+  final SupervisorAuthService _supervisorAuth = SupervisorAuthService();
   final Random _retryRandom = Random();
   HttpClient? _violationHttpClient;
   AppLifecycleState _appLifecycleState = AppLifecycleState.resumed;
+  final GlobalKey _desktopUtilitiesButtonKey = GlobalKey();
+  final ValueNotifier<({String message, Color color, IconData icon})?> _windowsStatusBannerNotifier =
+      ValueNotifier<({String message, Color color, IconData icon})?>(null);
+  Timer? _windowsStatusBannerTimer;
 
   // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
   // Keep loading, progress, elapsed seconds, and error state in localized ValueNotifiers
@@ -101,6 +114,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   late final ValueNotifier<String> _errorMessageNotifier;
   final ValueNotifier<int> _loadingElapsedSecondsNotifier = ValueNotifier<int>(0);
   late final Listenable _loadingOverlayListenable;
+  late final Listenable _topProgressListenable;
   late final Listenable _errorOverlayListenable;
 
   bool get _isLoading => _isLoadingNotifier.value;
@@ -131,8 +145,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   int _processFailRebuilds = 0;
   DateTime? _lastProcessFailRebuild;
   Timer? _loadingWatchdogTimer;
+  Timer? _autoRetryTimer;
 
-  final FocusNode _keyboardFocusNode = FocusNode();
   bool _isSupervisorDialogOpen = false;
 
   bool get _isMobile => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
@@ -152,7 +166,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     return null;
   }
 
-  static const Set<String> _passThroughSchemes = {'http', 'https', 'about', 'data', 'blob', 'javascript', 'file'};
+  static const Set<String> _passThroughSchemes = {'http', 'https', 'about', 'blob'};
   static const Set<String> _officeSchemes = {'ms-word', 'ms-excel', 'ms-powerpoint', 'ms-office'};
 
   @override
@@ -166,16 +180,24 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       _loadProgressNotifier,
       _loadingElapsedSecondsNotifier,
     ]);
+    _topProgressListenable = Listenable.merge([
+      _isLoadingNotifier,
+      _loadProgressNotifier,
+    ]);
     _errorOverlayListenable = Listenable.merge([
       _hasErrorNotifier,
       _errorMessageNotifier,
     ]);
+    _loadingOverlayListenable.addListener(_syncNativeWebViewVisibility);
+    _errorOverlayListenable.addListener(_syncNativeWebViewVisibility);
+    _kioskService.elevatedWindowBlockingNotifier.addListener(_syncNativeWebViewVisibility);
 
     WidgetsBinding.instance.addObserver(this);
-    _detector.onSupervisorRequested = _showSupervisorDialog;
+    _detector.onSupervisorRequested = _requestSupervisorPanel;
     _detector.onDomReady = _handleDomReady;
     _detector.onExternalOrOfficeUrlRequested = _handleJsExternalOrOfficeUrl;
     _kioskService.onRefreshRequested = _handleRefresh;
+    _kioskService.onSupervisorShortcutRequested = _requestSupervisorPanel;
     _kioskService.onViolationDetected = _handleKioskViolation;
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
 
@@ -322,35 +344,29 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   }
 
   Future<void> _initWindowsWebViewEnvironment({bool retry = false}) async {
-    if (!_isWindows) {
-      if (mounted) {
-        setState(() {
-          _isWebViewEnvReady = true;
-        });
-      }
-      return;
-    }
+    if (!_isWindows) return;
 
-    // Proactively ensure OS-level Windows webcam & mic permissions are Allow on every app launch
+    // Proactively ensure OS-level Windows webcam & mic permissions are Allow off the UI thread.
     if (!retry) {
       unawaited(_kioskService.forceWindowsCameraAccess());
     }
 
-    // Creation was already kicked off from main(); this normally resolves instantly
-    // or joins the in-flight future instead of starting a fresh sequential chain.
+    // Default WebView2 environment is used directly so InAppWebView mounts on Frame 1
+    // without waiting ~150ms on getAvailableVersion() or triggering a startup full-tree setState.
     final service = WebViewEnvironmentService.instance;
     _webViewEnvironment = await (retry ? service.retry() : service.warmUp());
-
-    if (mounted) {
-      setState(() {
-        _isWebViewEnvReady = true;
-      });
-    }
   }
 
   @override
   void dispose() {
     _stopLoadingWatchdog();
+    _autoRetryTimer?.cancel();
+    _autoRetryTimer = null;
+    _windowsStatusBannerTimer?.cancel();
+    _windowsStatusBannerTimer = null;
+    _loadingOverlayListenable.removeListener(_syncNativeWebViewVisibility);
+    _errorOverlayListenable.removeListener(_syncNativeWebViewVisibility);
+    _kioskService.elevatedWindowBlockingNotifier.removeListener(_syncNativeWebViewVisibility);
     WidgetsBinding.instance.removeObserver(this);
     if (widget.testWebViewBuilder == null &&
         !kIsWeb &&
@@ -358,6 +374,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       windowManager.removeListener(this);
     }
     _kioskService.onRefreshRequested = null;
+    _kioskService.onSupervisorShortcutRequested = null;
     _kioskService.onViolationDetected = null;
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
     _detector.onSupervisorRequested = null;
@@ -365,13 +382,152 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     _detector.onExternalOrOfficeUrlRequested = null;
     _violationHttpClient?.close(force: true);
     _violationHttpClient = null;
+    _windowsStatusBannerNotifier.dispose();
     _isLoadingNotifier.dispose();
     _loadProgressNotifier.dispose();
     _hasErrorNotifier.dispose();
     _errorMessageNotifier.dispose();
     _loadingElapsedSecondsNotifier.dispose();
-    _keyboardFocusNode.dispose();
     super.dispose();
+  }
+
+  bool get _usesWindowsNativeHwnd => _isWindows && widget.testWebViewBuilder == null;
+
+  void _syncNativeWebViewVisibility({bool force = false}) {
+    if (!_usesWindowsNativeHwnd) return;
+    final elevatedBlocked = _kioskService.elevatedWindowBlockingNotifier.value != null;
+    final coveredByFlutterOverlay =
+        (_isLoading && _loadProgress < 0.60) || _hasError || _modalOverlayDepth > 0 || elevatedBlocked;
+
+    final activePopupId = _popupViewIds.isNotEmpty ? _popupViewIds.last : null;
+    final String nextState;
+    if (coveredByFlutterOverlay) {
+      nextState = 'all_hidden';
+    } else if (_popupDialogDepth > 0) {
+      nextState = 'popup:${activePopupId ?? -1}';
+    } else {
+      nextState = 'main:${_mainWebViewId ?? -1}';
+    }
+
+    if (!force && _lastNativeVisibilityState == nextState) return;
+    _lastNativeVisibilityState = nextState;
+
+    if (coveredByFlutterOverlay) {
+      // Hide EVERY native WebView2 HWND (both main and any open popup) so Flutter modals
+      // (JS alert/confirm/prompt, Force Kamera, Supervisor PIN, Elevated Curtain) are never occluded.
+      unawaited(
+        _windowsWebViewManagerChannel.invokeMethod<void>('setAllViewsVisible', {
+          'visible': false,
+        }).catchError((Object _) {}),
+      );
+      return;
+    }
+
+    if (_popupDialogDepth > 0) {
+      // Hide main WebView and any lower popups; keep ONLY the topmost popup WebView visible.
+      if (activePopupId != null) {
+        unawaited(
+          _windowsWebViewManagerChannel.invokeMethod<void>('setAllViewsVisible', {
+            'visible': false,
+            'exceptId': activePopupId,
+          }).catchError((Object _) {}),
+        );
+        unawaited(
+          _windowsWebViewManagerChannel.invokeMethod<void>('setViewVisible', {
+            'id': activePopupId,
+            'visible': true,
+          }).catchError((Object _) {}),
+        );
+      } else if (_mainWebViewId != null) {
+        unawaited(
+          _windowsWebViewManagerChannel.invokeMethod<void>('setViewVisible', {
+            'id': _mainWebViewId,
+            'visible': false,
+          }).catchError((Object _) {}),
+        );
+      }
+      return;
+    }
+
+    if (_mainWebViewId != null) {
+      unawaited(
+        _windowsWebViewManagerChannel.invokeMethod<void>('setViewVisible', {
+          'id': _mainWebViewId,
+          'visible': true,
+        }).catchError((Object _) {}),
+      );
+    } else {
+      unawaited(
+        _windowsWebViewManagerChannel.invokeMethod<void>('setAllViewsVisible', {
+          'visible': true,
+        }).catchError((Object _) {}),
+      );
+    }
+  }
+
+  Future<T> _withWebViewOverlaySuspended<T>(Future<T> Function() action) async {
+    _modalOverlayDepth++;
+    _syncNativeWebViewVisibility();
+    try {
+      return await action();
+    } finally {
+      _modalOverlayDepth = (_modalOverlayDepth - 1).clamp(0, 999);
+      _syncNativeWebViewVisibility();
+    }
+  }
+
+  Future<T> _withPopupDialogActive<T>(Future<T> Function() action) async {
+    _popupDialogDepth++;
+    _syncNativeWebViewVisibility();
+    try {
+      return await action();
+    } finally {
+      _popupDialogDepth = (_popupDialogDepth - 1).clamp(0, 999);
+      _syncNativeWebViewVisibility();
+    }
+  }
+
+  void _showStatusFeedback(
+    String message, {
+    required Color backgroundColor,
+    IconData icon = Icons.info_outline_rounded,
+    Duration duration = const Duration(seconds: 3),
+  }) {
+    if (!mounted) return;
+    if (_usesWindowsNativeHwnd) {
+      _windowsStatusBannerTimer?.cancel();
+      _windowsStatusBannerNotifier.value = (
+        message: message,
+        color: backgroundColor,
+        icon: icon,
+      );
+      _windowsStatusBannerTimer = Timer(duration, () {
+        if (mounted) {
+          _windowsStatusBannerNotifier.value = null;
+        }
+      });
+      return;
+    }
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            Icon(icon, color: Colors.white, size: 18),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+        backgroundColor: backgroundColor,
+        duration: duration,
+      ),
+    );
   }
 
   void _handleDomReady(String url) {
@@ -409,7 +565,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   }
 
   String get _activeTargetUrl {
-    if (!kReleaseMode && EnvConfig().isLocal) {
+    if (!EnvConfig.isReleaseHardened && EnvConfig().isLocal) {
       return EnvConfig().localUrl;
     }
     return kHardcodedProductionUrl;
@@ -585,6 +741,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
 
   Future<void> _reloadOrLoadTargetUrl({bool forceLoadUrl = false}) async {
     if (!mounted) return;
+    _autoRetryTimer?.cancel();
+    _autoRetryTimer = null;
     final hadError = _hasError;
     _hasError = false;
     _errorMessage = '';
@@ -648,6 +806,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   }
 
   Future<void> _switchTargetServer(AppTargetMode newMode) async {
+    if (EnvConfig.isReleaseHardened) return;
     if (EnvConfig().targetMode == newMode) return;
     _autoRetryCount = 0;
     _hasLoadedSuccessfully = false;
@@ -667,28 +826,10 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     );
 
     if (mounted) {
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Row(
-            children: [
-              Icon(
-                newMode == AppTargetMode.local ? Icons.computer : Icons.cloud_done,
-                color: Colors.white,
-                size: 20,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Server: ${newMode == AppTargetMode.local ? "LOCAL (localhost)" : "PRODUCTION (ara-assessment.com)"}',
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-            ],
-          ),
-          backgroundColor: newMode == AppTargetMode.local ? Colors.blue.shade900 : Colors.teal.shade900,
-          duration: const Duration(seconds: 3),
-        ),
+      _showStatusFeedback(
+        'Server: ${newMode == AppTargetMode.local ? "LOCAL (localhost)" : "PRODUCTION (ara-assessment.com)"}',
+        backgroundColor: newMode == AppTargetMode.local ? Colors.blue.shade900 : Colors.teal.shade900,
+        icon: newMode == AppTargetMode.local ? Icons.computer : Icons.cloud_done,
       );
     }
   }
@@ -720,8 +861,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         return true;
       }
 
-      // Dev exit hotkeys: Escape or Ctrl+Q
-      if (_kioskService.isDevMode) {
+      // Dev shortcuts are strictly disabled in Release builds
+      if (!EnvConfig.isReleaseHardened && _kioskService.isDevMode) {
         if (event.logicalKey == LogicalKeyboardKey.escape ||
             (HardwareKeyboard.instance.isControlPressed && event.logicalKey == LogicalKeyboardKey.keyQ)) {
           _kioskService.exitApp();
@@ -749,13 +890,25 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           return true;
         }
       }
-      // Supervisor dialog hotkeys: Ctrl+Shift+F12, Alt+F12, or F12 in dev mode
-      if (event.logicalKey == LogicalKeyboardKey.f12 &&
-          (HardwareKeyboard.instance.isControlPressed ||
-           HardwareKeyboard.instance.isAltPressed ||
-           _kioskService.isDevMode)) {
-        _showSupervisorDialog();
-        return true;
+
+      // Supervisor panel shortcut:
+      // - Release builds: ONLY Ctrl+Shift+Alt+F12, and ONLY when a compile-time PIN hash is provisioned
+      //   (always requires PIN verification; Ctrl+F12 / Alt+F12 / F12 do nothing).
+      // - Debug builds: Ctrl+Shift+F12 or F12 in dev mode.
+      if (event.logicalKey == LogicalKeyboardKey.f12) {
+        final ctrl = HardwareKeyboard.instance.isControlPressed;
+        final shift = HardwareKeyboard.instance.isShiftPressed;
+        final alt = HardwareKeyboard.instance.isAltPressed;
+        if (EnvConfig.isReleaseHardened) {
+          if (ctrl && shift && alt && _supervisorAuth.isSupervisorPanelEnabled) {
+            _requestSupervisorPanel();
+            return true;
+          }
+          return false;
+        } else if ((ctrl && shift) || _kioskService.isDevMode) {
+          _requestSupervisorPanel();
+          return true;
+        }
       }
     }
     return false;
@@ -784,17 +937,12 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   // ---------------------------------------------------------------------------
 
   void _showOfficeResult(OfficeLaunchResult res) {
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(res.message),
-        backgroundColor: res.success
-            ? Colors.green.shade800
-            : (res.openedStore ? Colors.orange.shade800 : Colors.red.shade800),
-        duration: const Duration(seconds: 3),
-      ),
+    _showStatusFeedback(
+      res.message,
+      backgroundColor: res.success
+          ? Colors.green.shade800
+          : (res.openedStore ? Colors.orange.shade800 : Colors.red.shade800),
+      icon: res.success ? Icons.check_circle_outline_rounded : Icons.error_outline_rounded,
     );
   }
 
@@ -811,6 +959,13 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       // Sub-frames are left alone so embedded viewers keep working.
       if (action.isForMainFrame && OfficeDocumentService.isOfficeDocumentUrl(uri)) {
         unawaited(_openPortalDocument(uri));
+        return NavigationActionPolicy.CANCEL;
+      }
+      // In Release builds, enforce strict main-frame domain allowlist on all platforms.
+      if (EnvConfig.isReleaseHardened &&
+          action.isForMainFrame &&
+          !AssessmentDetector.isAllowedPortalUrl(uri.toString())) {
+        debugPrint('[InAppWebView] Blocked non-portal main-frame navigation in Release: $uri');
         return NavigationActionPolicy.CANCEL;
       }
       return NavigationActionPolicy.ALLOW;
@@ -860,7 +1015,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       );
     }
     try {
-      await showDialog<void>(
+      await _withWebViewOverlaySuspended(() => showDialog<void>(
         context: context,
         useRootNavigator: true,
         barrierDismissible: false,
@@ -900,7 +1055,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
             ),
           ],
         ),
-      );
+      ));
     } catch (e) {
       debugPrint('[InAppWebView] Error showing JS Alert dialog: $e');
     }
@@ -924,7 +1079,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     }
     bool confirmed = false;
     try {
-      final res = await showDialog<bool>(
+      final res = await _withWebViewOverlaySuspended(() => showDialog<bool>(
         context: context,
         useRootNavigator: true,
         barrierDismissible: false,
@@ -968,7 +1123,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
             ),
           ],
         ),
-      );
+      ));
       confirmed = res ?? false;
     } catch (e) {
       debugPrint('[InAppWebView] Error showing JS Confirm dialog: $e');
@@ -992,54 +1147,19 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         action: JsPromptResponseAction.CANCEL,
       );
     }
-    final textController = TextEditingController(text: defaultValue);
     String? submittedValue;
     try {
-      submittedValue = await showDialog<String>(
+      submittedValue = await _withWebViewOverlaySuspended(() => showDialog<String>(
         context: context,
         useRootNavigator: true,
         barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1E1E2E),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          title: Text(
-            message.isNotEmpty ? message : 'Masukkan Input',
-            style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
-          ),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 440),
-            child: TextField(
-              controller: textController,
-              autofocus: true,
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                filled: true,
-                fillColor: Colors.white10,
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-              ),
-              onSubmitted: (val) => Navigator.of(ctx).pop(val),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(null),
-              child: const Text('Batal', style: TextStyle(color: Colors.white70)),
-            ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF00AEF0),
-                foregroundColor: Colors.white,
-              ),
-              onPressed: () => Navigator.of(ctx).pop(textController.text),
-              child: const Text('OK'),
-            ),
-          ],
+        builder: (ctx) => _JsPromptDialog(
+          message: message,
+          defaultValue: defaultValue,
         ),
-      );
+      ));
     } catch (e) {
       debugPrint('[InAppWebView] Error showing JS Prompt dialog: $e');
-    } finally {
-      textController.dispose();
     }
     return JsPromptResponse(
       handledByClient: true,
@@ -1053,111 +1173,213 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     CreateWindowAction createWindowAction,
   ) async {
     final targetUrl = createWindowAction.request.url;
-    if (targetUrl != null) {
-      final uri = Uri.tryParse(targetUrl.toString());
+    final targetStr = targetUrl?.toString().trim() ?? '';
+    if (targetStr.isNotEmpty) {
+      final uri = Uri.tryParse(targetStr);
       if (uri != null && OfficeDocumentService.isOfficeDocumentUrl(uri)) {
         unawaited(_openPortalDocument(uri));
         return false;
       }
+      // In Release builds (and during exams), block popups targeting non-portal domains or about:blank escapes.
+      final blockedExternal = !AssessmentDetector.isAllowedPortalUrl(targetStr) &&
+          (EnvConfig.isReleaseHardened || _kioskService.currentMode != AssessmentMode.normal);
+      if (blockedExternal) {
+        debugPrint('[InAppWebView] Blocked external/untrusted popup window: $targetStr');
+        _showStatusFeedback(
+          'Membuka jendela luar diblokir demi keamanan sesi asesmen.',
+          backgroundColor: Colors.red.shade800,
+          icon: Icons.block_rounded,
+        );
+        return false;
+      }
+    } else if (EnvConfig.isReleaseHardened) {
+      debugPrint('[InAppWebView] Blocked empty/about:blank popup window in Release build.');
+      return false;
     }
 
     if (!mounted) return false;
 
-    // Open genuine in-app popup window so window.open(), target="_blank", and window.close()
-    // work universally just like a standard desktop/mobile browser.
+    final popupInspectable = !EnvConfig.isReleaseHardened && (_kioskService.isDevMode || kDebugMode);
+    final popupWindowId = createWindowAction.windowId;
+
+    // Open genuine in-app popup window using 2-level visibility so alerts over popups never deadlock.
     unawaited(
-      showDialog<void>(
-        context: context,
-        useRootNavigator: true,
-        barrierDismissible: true,
-        builder: (ctx) => Dialog(
-          backgroundColor: const Color(0xFF1E1E2E),
-          insetPadding: const EdgeInsets.all(24),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(
-            width: 960,
-            height: 680,
-            child: Column(
-              children: [
-                Container(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  color: const Color(0xFF2B2B2B),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.open_in_new_rounded, color: Color(0xFF00AEF0), size: 16),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          targetUrl?.toString().isNotEmpty == true
-                              ? targetUrl.toString()
-                              : 'Jendela Portal ARA Assessment',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: Colors.white70, fontSize: 12),
-                        ),
+      _withPopupDialogActive(() async {
+        int? createdPopupViewId;
+        try {
+          await showDialog<void>(
+            context: context,
+            useRootNavigator: true,
+            barrierDismissible: true,
+            builder: (ctx) => Dialog(
+              backgroundColor: const Color(0xFF1E1E2E),
+              insetPadding: const EdgeInsets.all(24),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              clipBehavior: Clip.antiAlias,
+              child: SizedBox(
+                width: 960,
+                height: 680,
+                child: Column(
+                  children: [
+                    Container(
+                      height: 40,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      color: const Color(0xFF2B2B2B),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.open_in_new_rounded, color: Color(0xFF00AEF0), size: 16),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              targetStr.isNotEmpty
+                                  ? targetStr
+                                  : 'Jendela Portal ARA Assessment',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: Colors.white70, fontSize: 12),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 18),
+                            tooltip: 'Tutup Jendela',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                            onPressed: () => Navigator.of(ctx, rootNavigator: true).pop(),
+                          ),
+                        ],
                       ),
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 18),
-                        tooltip: 'Tutup Jendela',
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-                        onPressed: () => Navigator.of(ctx, rootNavigator: true).pop(),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: InAppWebView(
-                    windowId: createWindowAction.windowId,
-                    initialUrlRequest: targetUrl != null ? createWindowAction.request : null,
-                    initialUserScripts: UnmodifiableListView<UserScript>([
-                      UserScript(
-                        source: _buildCameraCompatibilityScript(),
-                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
-                      ),
-                    ]),
-                    initialSettings: InAppWebViewSettings(
-                      javaScriptEnabled: true,
-                      allowsInlineMediaPlayback: true,
-                      mediaPlaybackRequiresUserGesture: false,
-                      domStorageEnabled: true,
-                      databaseEnabled: true,
-                      thirdPartyCookiesEnabled: true,
-                      mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
-                      javaScriptCanOpenWindowsAutomatically: true,
-                      supportMultipleWindows: true,
-                      useOnDownloadStart: true,
-                      userAgent: _platformUserAgent,
                     ),
-                    onJsAlert: _handleJsAlert,
-                    onJsConfirm: _handleJsConfirm,
-                    onJsPrompt: _handleJsPrompt,
-                    onDownloadStartRequest: _handleDownload,
-                    onPermissionRequest: (ctrl, request) async {
-                      return PermissionResponse(
-                        resources: request.resources,
-                        action: PermissionResponseAction.GRANT,
-                      );
-                    },
-                    onCloseWindow: (ctrl) {
-                      if (Navigator.of(ctx, rootNavigator: true).canPop()) {
-                        Navigator.of(ctx, rootNavigator: true).pop();
-                      }
-                    },
-                  ),
+                    Expanded(
+                      child: InAppWebView(
+                        windowId: popupWindowId,
+                        initialUrlRequest: targetUrl != null ? createWindowAction.request : null,
+                        initialUserScripts: UnmodifiableListView<UserScript>([
+                          UserScript(
+                            source: _buildCameraCompatibilityScript(),
+                            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                          ),
+                          UserScript(
+                            source: AssessmentDetector.injectedScript,
+                            injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                          ),
+                        ]),
+                        initialSettings: InAppWebViewSettings(
+                          javaScriptEnabled: true,
+                          allowsInlineMediaPlayback: true,
+                          mediaPlaybackRequiresUserGesture: false,
+                          domStorageEnabled: true,
+                          databaseEnabled: true,
+                          thirdPartyCookiesEnabled: true,
+                          allowFileAccess: false,
+                          allowContentAccess: false,
+                          isInspectable: popupInspectable,
+                          disableContextMenu: EnvConfig.isReleaseHardened,
+                          mixedContentMode: EnvConfig.isReleaseHardened
+                              ? MixedContentMode.MIXED_CONTENT_NEVER_ALLOW
+                              : MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+                          javaScriptCanOpenWindowsAutomatically: true,
+                          supportMultipleWindows: true,
+                          useOnDownloadStart: true,
+                          useShouldOverrideUrlLoading: !_isWindows,
+                          userAgent: _platformUserAgent,
+                        ),
+                        onWebViewCreated: (popupCtrl) {
+                          final pid = popupCtrl.getViewId();
+                          if (pid is int) {
+                            createdPopupViewId = pid;
+                            _popupViewIds.add(pid);
+                            _syncNativeWebViewVisibility(force: true);
+                          }
+                        },
+                        onJsAlert: _handleJsAlert,
+                        onJsConfirm: _handleJsConfirm,
+                        onJsPrompt: _handleJsPrompt,
+                        onCreateWindow: _handleCreateWindow,
+                        shouldOverrideUrlLoading: _isWindows ? null : _handleNavigation,
+                        onDownloadStartRequest: _handleDownload,
+                        onReceivedServerTrustAuthRequest: (ctrl, challenge) async {
+                          if (EnvConfig.isReleaseHardened) {
+                            return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.CANCEL);
+                          }
+                          return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.PROCEED);
+                        },
+                        shouldAllowDeprecatedTLS: (ctrl, challenge) async {
+                          return EnvConfig.isReleaseHardened
+                              ? ShouldAllowDeprecatedTLSAction.CANCEL
+                              : ShouldAllowDeprecatedTLSAction.ALLOW;
+                        },
+                        onPermissionRequest: (ctrl, request) async {
+                          final originStr = request.origin.toString();
+                          if (EnvConfig.isReleaseHardened &&
+                              originStr.isNotEmpty &&
+                              !AssessmentDetector.isAllowedPortalUrl(originStr)) {
+                            debugPrint('[InAppWebView] Denied popup permission for unauthorized origin: $originStr');
+                            return PermissionResponse(
+                              resources: request.resources,
+                              action: PermissionResponseAction.DENY,
+                            );
+                          }
+                          return PermissionResponse(
+                            resources: request.resources,
+                            action: PermissionResponseAction.GRANT,
+                          );
+                        },
+                        onCloseWindow: (ctrl) {
+                          if (Navigator.of(ctx, rootNavigator: true).canPop()) {
+                            Navigator.of(ctx, rootNavigator: true).pop();
+                          }
+                        },
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
-        ),
-      ),
+          );
+        } finally {
+          if (createdPopupViewId != null) {
+            _popupViewIds.remove(createdPopupViewId);
+          }
+          if (_usesWindowsNativeHwnd) {
+            unawaited(
+              _windowsWebViewManagerChannel.invokeMethod<void>('disposeWindow', {
+                'windowId': popupWindowId,
+              }).catchError((Object _) {}),
+            );
+          }
+        }
+      }),
     );
     return true;
   }
 
   Future<void> _launchOfficeScheme(Uri uri) async {
+    // Fail-closed in Release builds: require an explicit official HTTPS portal URL payload
+    // inside ms-word:/ms-excel:/ms-powerpoint: URIs (blocks UNC \\host\share, file:///, and
+    // percent-encoded external payloads).
+    if (EnvConfig.isReleaseHardened) {
+      final raw = uri.toString();
+      String decoded = raw;
+      try {
+        decoded = Uri.decodeFull(raw);
+      } catch (_) {}
+      final lowerDecoded = decoded.toLowerCase();
+      final matches = RegExp(r'https?://[^\s|]+', caseSensitive: false).allMatches(decoded).toList();
+      final hasDangerousPayload =
+          lowerDecoded.contains(r'\\') || lowerDecoded.contains('file:');
+      final allMatchesAllowed = matches.isNotEmpty &&
+          matches.every((m) => AssessmentDetector.isAllowedPortalUrl(m.group(0) ?? ''));
+      if (hasDangerousPayload || !allMatchesAllowed) {
+        debugPrint('[InAppWebView] Blocked untrusted/non-portal Office URI in Release: $raw');
+        _showStatusFeedback(
+          'Tautan dokumen eksternal tidak diizinkan.',
+          backgroundColor: Colors.red.shade800,
+          icon: Icons.block_rounded,
+        );
+        return;
+      }
+    }
+
     final scheme = uri.scheme.toLowerCase();
     final app = scheme == 'ms-excel'
         ? OfficeAppConfig.excel
@@ -1205,27 +1427,12 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       return;
     }
 
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          const SnackBar(
-            content: Row(
-              children: [
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                ),
-                SizedBox(width: 12),
-                Expanded(child: Text('Mengunduh & membuka dokumen...')),
-              ],
-            ),
-            backgroundColor: Color(0xFF1E1E2E),
-            duration: Duration(minutes: 2),
-          ),
-        );
-    }
+    _showStatusFeedback(
+      'Mengunduh & membuka dokumen...',
+      backgroundColor: const Color(0xFF1E1E2E),
+      icon: Icons.download_rounded,
+      duration: const Duration(minutes: 2),
+    );
 
     final res = await service.downloadAndOpen(
       url: uri,
@@ -1236,40 +1443,79 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     _showOfficeResult(res);
   }
 
-  void _showSupervisorDialog() {
+  Future<void> _requestSupervisorPanel() async {
     if (!mounted || _isSupervisorDialogOpen) return;
+    if (!_supervisorAuth.isSupervisorPanelEnabled) {
+      debugPrint('[WebViewScreen] Supervisor panel is disabled in Release build (no compile-time PIN configured).');
+      return;
+    }
+
+    if (_supervisorAuth.requiresPin) {
+      final verified = await _showSupervisorPinDialog();
+      if (!verified || !mounted) return;
+    }
+
+    await _showSupervisorDialog();
+  }
+
+  Future<bool> _showSupervisorPinDialog() async {
+    if (!mounted || _isSupervisorDialogOpen) return false;
     _isSupervisorDialogOpen = true;
 
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            return AlertDialog(
-              backgroundColor: const Color(0xFF1E1E2E),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-              title: const Row(
-                children: [
-                  Icon(Icons.shield_outlined, color: Colors.amber),
-                  SizedBox(width: 8),
-                  Text(
-                    'Panel Pengawas / Debugger',
-                    style: TextStyle(color: Colors.white, fontSize: 18),
-                  ),
-                ],
-              ),
-              content: SingleChildScrollView(
-                child: AnimatedBuilder(
-                  animation: Listenable.merge([_kioskService.modeNotifier, _kioskService.manualOverrideNotifier]),
-                  builder: (context, _) {
-                    final currentMode = _kioskService.currentMode;
-                    final isManual = _kioskService.isManualOverride;
+    bool verified = false;
+    try {
+      final result = await _withWebViewOverlaySuspended(() => showDialog<bool>(
+        context: context,
+        useRootNavigator: true,
+        barrierDismissible: true,
+        builder: (ctx) => _SupervisorPinDialog(auth: _supervisorAuth),
+      ));
+      verified = result == true;
+    } finally {
+      _isSupervisorDialogOpen = false;
+    }
+    return verified;
+  }
 
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+  Future<void> _showSupervisorDialog() async {
+    if (!mounted || _isSupervisorDialogOpen) return;
+    if (!_supervisorAuth.isSupervisorPanelEnabled) return;
+    _isSupervisorDialogOpen = true;
+
+    final isRelease = EnvConfig.isReleaseHardened;
+
+    try {
+      await _withWebViewOverlaySuspended(() => showDialog<void>(
+        context: context,
+        useRootNavigator: true,
+        builder: (ctx) {
+          return StatefulBuilder(
+            builder: (context, setDialogState) {
+              return AlertDialog(
+                backgroundColor: const Color(0xFF1E1E2E),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                title: Row(
+                  children: [
+                    const Icon(Icons.shield_outlined, color: Colors.amber),
+                    const SizedBox(width: 8),
+                    Text(
+                      isRelease ? 'Panel Pengawas Terautentikasi' : 'Panel Pengawas / Debugger',
+                      style: const TextStyle(color: Colors.white, fontSize: 18),
+                    ),
+                  ],
+                ),
+                content: SingleChildScrollView(
+                  child: AnimatedBuilder(
+                    animation: Listenable.merge([_kioskService.modeNotifier, _kioskService.manualOverrideNotifier]),
+                    builder: (context, _) {
+                      final currentMode = _kioskService.currentMode;
+                      final isManual = _kioskService.isManualOverride;
+
+                      // Release builds ONLY display status + emergency actions (never unlock/dev/bypass/localhost).
+                      if (isRelease) {
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
                               'Mode: ${currentMode == AssessmentMode.normal ? "NORMAL" : "UJIAN (EXAM)"}',
@@ -1281,237 +1527,251 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                                 fontSize: 15,
                               ),
                             ),
-                            const Spacer(),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: isManual ? Colors.amber.shade900 : Colors.green.shade900,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Text(
-                                isManual ? 'TERKUNCI MANUAL' : 'OTOMATIS (WEB)',
-                                style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                              ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Opsi pengembang, bypass lockdown, dan perpindahan server dinonaktifkan secara permanen pada build rilis.',
+                              style: TextStyle(color: Colors.white70, fontSize: 12.5, height: 1.4),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 16),
-                        const Text(
-                          'Pilih Mode (Kunci Manual):',
-                          style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 8),
-                        ListTile(
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          tileColor: (!isManual)
-                              ? Colors.blue.withValues(alpha: 0.15)
-                              : Colors.transparent,
-                          leading: const Icon(Icons.autorenew, color: Colors.blueAccent),
-                          title: const Text('Mode Otomatis (Ikuti Portal Web)',
-                              style: TextStyle(color: Colors.white, fontSize: 14)),
-                          subtitle: const Text('Lepas kunci manual, ikuti URL / DOM halaman',
-                              style: TextStyle(color: Colors.white54, fontSize: 11)),
-                          onTap: () async {
-                            _kioskService.clearManualOverride();
-                            final currentUrl = await _webViewController?.getUrl();
-                            if (currentUrl != null) {
-                              _detector.evaluateUrl(currentUrl.toString());
-                            }
-                            if (ctx.mounted) Navigator.pop(ctx);
-                          },
-                        ),
-                        const SizedBox(height: 4),
-                        ListTile(
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          tileColor: (isManual && currentMode == AssessmentMode.normal)
-                              ? Colors.white12
-                              : Colors.transparent,
-                          leading: const Icon(Icons.lock_open, color: Colors.greenAccent),
-                          title: const Text('Kunci: Normal (Bebas / Tanpa Kiosk)',
-                              style: TextStyle(color: Colors.white, fontSize: 14)),
-                          onTap: () async {
-                            await _kioskService.setManualMode(AssessmentMode.normal);
-                            if (ctx.mounted) Navigator.pop(ctx);
-                          },
-                        ),
-                        const SizedBox(height: 4),
-                        ListTile(
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          tileColor: (isManual && currentMode != AssessmentMode.normal)
-                              ? Colors.white12
-                              : Colors.transparent,
-                          leading: const Icon(Icons.lock, color: Colors.redAccent),
-                          title: const Text('Kunci: Mode Ujian (Hanya ARA & Office Utilities)',
-                              style: TextStyle(color: Colors.white, fontSize: 14)),
-                          subtitle: const Text('Bolehkan Word, Excel, & PowerPoint; blokir semua aplikasi lain',
-                              style: TextStyle(color: Colors.white54, fontSize: 11)),
-                          onTap: () async {
-                            await _kioskService.setManualMode(AssessmentMode.exam);
-                            if (ctx.mounted) Navigator.pop(ctx);
-                          },
-                        ),
-                        const Divider(color: Colors.white24, height: 24),
-                        const Text(
-                          'Buka Aplikasi Utilities (Word, PPT):',
-                          style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFF2B579A),
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                        );
+                      }
+
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text(
+                                'Mode: ${currentMode == AssessmentMode.normal ? "NORMAL" : "UJIAN (EXAM)"}',
+                                style: TextStyle(
+                                  color: currentMode == AssessmentMode.normal
+                                      ? Colors.greenAccent
+                                      : Colors.redAccent,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 15,
                                 ),
-                                icon: const Icon(Icons.description, size: 16),
-                                label: const Text('Word', style: TextStyle(fontSize: 12)),
-                                onPressed: () {
-                                  Navigator.pop(ctx);
-                                  _handleLaunchOffice('word');
-                                },
                               ),
-                            ),
-                            // const SizedBox(width: 8),
-                            // Expanded(
-                            //   child: ElevatedButton.icon(
-                            //     style: ElevatedButton.styleFrom(
-                            //       backgroundColor: const Color(0xFF217346),
-                            //       foregroundColor: Colors.white,
-                            //       padding: const EdgeInsets.symmetric(vertical: 8),
-                            //     ),
-                            //     icon: const Icon(Icons.table_chart, size: 16),
-                            //     label: const Text('Excel', style: TextStyle(fontSize: 12)),
-                            //     onPressed: () {
-                            //       Navigator.pop(ctx);
-                            //       _handleLaunchOffice('excel');
-                            //     },
-                            //   ),
-                            // ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: const Color(0xFFD24726),
-                                  foregroundColor: Colors.white,
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                              const Spacer(),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: isManual ? Colors.amber.shade900 : Colors.green.shade900,
+                                  borderRadius: BorderRadius.circular(6),
                                 ),
-                                icon: const Icon(Icons.slideshow, size: 16),
-                                label: const Text('PPT', style: TextStyle(fontSize: 12)),
-                                onPressed: () {
-                                  Navigator.pop(ctx);
-                                  _handleLaunchOffice('powerpoint');
-                                },
+                                child: Text(
+                                  isManual ? 'TERKUNCI MANUAL' : 'OTOMATIS (WEB)',
+                                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                ),
                               ),
-                            ),
-                          ],
-                        ),
-                        const Divider(color: Colors.white24, height: 24),
-                        const Text(
-                          'Pilih Target Server (URL Mode):',
-                          style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 8),
-                        ListTile(
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          tileColor: EnvConfig().isLocal ? Colors.blue.withValues(alpha: 0.2) : Colors.transparent,
-                          leading: const Icon(Icons.computer, color: Colors.blueAccent),
-                          title: const Text('Mode Local (Localhost)', style: TextStyle(color: Colors.white, fontSize: 14)),
-                          subtitle: Text(EnvConfig().localUrl, style: const TextStyle(color: Colors.white54, fontSize: 11)),
-                          trailing: EnvConfig().isLocal ? const Icon(Icons.check_circle, color: Colors.blueAccent, size: 20) : null,
-                          onTap: () async {
-                            Navigator.pop(ctx);
-                            await _switchTargetServer(AppTargetMode.local);
-                          },
-                        ),
-                        const SizedBox(height: 4),
-                        ListTile(
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                          tileColor: EnvConfig().isProduction ? Colors.green.withValues(alpha: 0.2) : Colors.transparent,
-                          leading: const Icon(Icons.cloud_outlined, color: Colors.greenAccent),
-                          title: const Text('Mode Production (Link Asli)', style: TextStyle(color: Colors.white, fontSize: 14)),
-                          subtitle: Text(EnvConfig().productionUrl, style: const TextStyle(color: Colors.white54, fontSize: 11)),
-                          trailing: EnvConfig().isProduction ? const Icon(Icons.check_circle, color: Colors.greenAccent, size: 20) : null,
-                          onTap: () async {
-                            Navigator.pop(ctx);
-                            await _switchTargetServer(AppTargetMode.production);
-                          },
-                        ),
-                        const Divider(color: Colors.white24, height: 24),
-                        const Text(
-                          'Opsi Pengembang (Development):',
-                          style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
-                        ),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('Development Mode', style: TextStyle(color: Colors.white, fontSize: 13)),
-                          subtitle: const Text('Bolehkan Task Manager, Browser, IDE, & Alt+F4',
-                              style: TextStyle(color: Colors.white54, fontSize: 11)),
-                          value: _kioskService.isDevMode,
-                          activeThumbColor: Colors.amber,
-                          onChanged: (val) {
-                            setDialogState(() {
-                              setState(() {
-                                _kioskService.isDevMode = val;
-                                EnvConfig().isDevMode = val;
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          const Text(
+                            'Pilih Mode (Kunci Manual):',
+                            style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 8),
+                          ListTile(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            tileColor: (!isManual)
+                                ? Colors.blue.withValues(alpha: 0.15)
+                                : Colors.transparent,
+                            leading: const Icon(Icons.autorenew, color: Colors.blueAccent),
+                            title: const Text('Mode Otomatis (Ikuti Portal Web)',
+                                style: TextStyle(color: Colors.white, fontSize: 14)),
+                            subtitle: const Text('Lepas kunci manual, ikuti URL / DOM halaman',
+                                style: TextStyle(color: Colors.white54, fontSize: 11)),
+                            onTap: () async {
+                              _kioskService.clearManualOverride();
+                              final currentUrl = await _webViewController?.getUrl();
+                              if (currentUrl != null) {
+                                _detector.evaluateUrl(currentUrl.toString());
+                              }
+                              if (ctx.mounted) Navigator.pop(ctx);
+                            },
+                          ),
+                          const SizedBox(height: 4),
+                          ListTile(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            tileColor: (isManual && currentMode == AssessmentMode.normal)
+                                ? Colors.white12
+                                : Colors.transparent,
+                            leading: const Icon(Icons.lock_open, color: Colors.greenAccent),
+                            title: const Text('Kunci: Normal (Bebas / Tanpa Kiosk)',
+                                style: TextStyle(color: Colors.white, fontSize: 14)),
+                            onTap: () async {
+                              await _kioskService.setManualMode(AssessmentMode.normal);
+                              if (ctx.mounted) Navigator.pop(ctx);
+                            },
+                          ),
+                          const SizedBox(height: 4),
+                          ListTile(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            tileColor: (isManual && currentMode != AssessmentMode.normal)
+                                ? Colors.white12
+                                : Colors.transparent,
+                            leading: const Icon(Icons.lock, color: Colors.redAccent),
+                            title: const Text('Kunci: Mode Ujian (Hanya ARA & Office Utilities)',
+                                style: TextStyle(color: Colors.white, fontSize: 14)),
+                            subtitle: const Text('Bolehkan Word, Excel, & PowerPoint; blokir semua aplikasi lain',
+                                style: TextStyle(color: Colors.white54, fontSize: 11)),
+                            onTap: () async {
+                              await _kioskService.setManualMode(AssessmentMode.exam);
+                              if (ctx.mounted) Navigator.pop(ctx);
+                            },
+                          ),
+                          const Divider(color: Colors.white24, height: 24),
+                          const Text(
+                            'Buka Aplikasi Utilities (Word, PPT):',
+                            style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFF2B579A),
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                  ),
+                                  icon: const Icon(Icons.description, size: 16),
+                                  label: const Text('Word', style: TextStyle(fontSize: 12)),
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _handleLaunchOffice('word');
+                                  },
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: ElevatedButton.icon(
+                                  style: ElevatedButton.styleFrom(
+                                    backgroundColor: const Color(0xFFD24726),
+                                    foregroundColor: Colors.white,
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                  ),
+                                  icon: const Icon(Icons.slideshow, size: 16),
+                                  label: const Text('PPT', style: TextStyle(fontSize: 12)),
+                                  onPressed: () {
+                                    Navigator.pop(ctx);
+                                    _handleLaunchOffice('powerpoint');
+                                  },
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Divider(color: Colors.white24, height: 24),
+                          const Text(
+                            'Pilih Target Server (URL Mode):',
+                            style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 8),
+                          ListTile(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            tileColor: EnvConfig().isLocal ? Colors.blue.withValues(alpha: 0.2) : Colors.transparent,
+                            leading: const Icon(Icons.computer, color: Colors.blueAccent),
+                            title: const Text('Mode Local (Localhost)', style: TextStyle(color: Colors.white, fontSize: 14)),
+                            subtitle: Text(EnvConfig().localUrl, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                            trailing: EnvConfig().isLocal ? const Icon(Icons.check_circle, color: Colors.blueAccent, size: 20) : null,
+                            onTap: () async {
+                              Navigator.pop(ctx);
+                              await _switchTargetServer(AppTargetMode.local);
+                            },
+                          ),
+                          const SizedBox(height: 4),
+                          ListTile(
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                            tileColor: EnvConfig().isProduction ? Colors.green.withValues(alpha: 0.2) : Colors.transparent,
+                            leading: const Icon(Icons.cloud_outlined, color: Colors.greenAccent),
+                            title: const Text('Mode Production (Link Asli)', style: TextStyle(color: Colors.white, fontSize: 14)),
+                            subtitle: Text(EnvConfig().productionUrl, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                            trailing: EnvConfig().isProduction ? const Icon(Icons.check_circle, color: Colors.greenAccent, size: 20) : null,
+                            onTap: () async {
+                              Navigator.pop(ctx);
+                              await _switchTargetServer(AppTargetMode.production);
+                            },
+                          ),
+                          const Divider(color: Colors.white24, height: 24),
+                          const Text(
+                            'Opsi Pengembang (Development):',
+                            style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
+                          ),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Development Mode', style: TextStyle(color: Colors.white, fontSize: 13)),
+                            subtitle: const Text('Bolehkan Task Manager, Browser, IDE, & Alt+F4',
+                                style: TextStyle(color: Colors.white54, fontSize: 11)),
+                            value: _kioskService.isDevMode,
+                            activeThumbColor: Colors.amber,
+                            onChanged: (val) {
+                              setDialogState(() {
+                                setState(() {
+                                  _kioskService.isDevMode = val;
+                                  EnvConfig().isDevMode = val;
+                                });
                               });
-                            });
-                          },
-                        ),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: const Text('Bypass Lockdown Window', style: TextStyle(color: Colors.white, fontSize: 13)),
-                          subtitle: const Text('Nonaktifkan fullscreen, auto-minimize, & always-on-top',
-                              style: TextStyle(color: Colors.white54, fontSize: 11)),
-                          value: _kioskService.devBypassLockdown,
-                          activeThumbColor: Colors.amber,
-                          onChanged: (val) async {
-                            await _kioskService.toggleDevBypassLockdown();
-                            setDialogState(() {
-                              setState(() {});
-                            });
-                          },
-                        ),
-                      ],
-                    );
-                  },
+                            },
+                          ),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Bypass Lockdown Window', style: TextStyle(color: Colors.white, fontSize: 13)),
+                            subtitle: const Text('Nonaktifkan fullscreen, auto-minimize, & always-on-top',
+                                style: TextStyle(color: Colors.white54, fontSize: 11)),
+                            value: _kioskService.devBypassLockdown,
+                            activeThumbColor: Colors.amber,
+                            onChanged: (val) async {
+                              await _kioskService.toggleDevBypassLockdown();
+                              setDialogState(() {
+                                setState(() {});
+                              });
+                            },
+                          ),
+                        ],
+                      );
+                    },
+                  ),
                 ),
-              ),
-              actions: [
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade800),
-                  icon: const Icon(Icons.power_settings_new, color: Colors.white, size: 16),
-                  label: const Text('Keluar Aplikasi', style: TextStyle(color: Colors.white)),
-                  onPressed: () async {
-                    Navigator.pop(ctx);
-                    await _kioskService.exitApp();
-                  },
-                ),
-                TextButton(
-                  onPressed: () {
-                    _webViewController?.reload();
-                    Navigator.pop(ctx);
-                  },
-                  child: const Text('Reload Web', style: TextStyle(color: Colors.blueAccent)),
-                ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF605CA8)),
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Tutup', style: TextStyle(color: Colors.white)),
-                ),
-              ],
-            );
-          },
-        );
-      },
-    ).then((_) {
+                actions: [
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.red.shade800),
+                    icon: const Icon(Icons.power_settings_new, color: Colors.white, size: 16),
+                    label: Text(
+                      isRelease ? 'Keluar Darurat' : 'Keluar Aplikasi',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      debugPrint('[WebViewScreen] Supervisor-initiated application exit (release=$isRelease)');
+                      await _kioskService.exitApp();
+                    },
+                  ),
+                  TextButton(
+                    onPressed: () {
+                      _webViewController?.reload();
+                      Navigator.pop(ctx);
+                    },
+                    child: const Text('Reload Web', style: TextStyle(color: Colors.blueAccent)),
+                  ),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF605CA8)),
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Tutup', style: TextStyle(color: Colors.white)),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      ));
+    } finally {
       _isSupervisorDialogOpen = false;
-    });
+    }
   }
 
   void _ensureCachedWebViewConfig() {
-    final inspectable = _kioskService.isDevMode || kDebugMode;
+    final inspectable = !EnvConfig.isReleaseHardened && (_kioskService.isDevMode || kDebugMode);
     if (_cachedInitialSettings != null &&
         _cachedInitialUserScripts != null &&
         _cachedConfigRebuildKey == _webViewRebuildKey &&
@@ -1540,11 +1800,14 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       databaseEnabled: true,
       supportZoom: false,
       isInspectable: inspectable,
+      disableContextMenu: EnvConfig.isReleaseHardened,
       transparentBackground: false,
-      mixedContentMode: MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
+      mixedContentMode: EnvConfig.isReleaseHardened
+          ? MixedContentMode.MIXED_CONTENT_NEVER_ALLOW
+          : MixedContentMode.MIXED_CONTENT_ALWAYS_ALLOW,
       thirdPartyCookiesEnabled: true,
-      allowFileAccess: true,
-      allowContentAccess: true,
+      allowFileAccess: false,
+      allowContentAccess: false,
       javaScriptCanOpenWindowsAutomatically: true,
       supportMultipleWindows: true,
       cacheEnabled: true,
@@ -1582,6 +1845,11 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         initialSettings: _cachedInitialSettings,
         onWebViewCreated: (controller) {
           _webViewController = controller;
+          final viewId = controller.getViewId();
+          if (viewId is int) {
+            _mainWebViewId = viewId;
+            _syncNativeWebViewVisibility(force: true);
+          }
           _detector.registerJsHandlers(controller);
           // Camera compatibility & detection scripts are registered once via initialUserScripts
           // (supported natively on all platforms incl. the Windows fork); no dynamic duplicates.
@@ -1607,8 +1875,18 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           }
         },
         onPermissionRequest: (controller, request) async {
-          debugPrint('[InAppWebView] WebRTC Permission requested: ${request.resources}');
-          // Grant camera and microphone access to the web portal automatically
+          final originStr = request.origin.toString();
+          debugPrint('[InAppWebView] WebRTC Permission requested from $originStr: ${request.resources}');
+          if (EnvConfig.isReleaseHardened &&
+              originStr.isNotEmpty &&
+              !AssessmentDetector.isAllowedPortalUrl(originStr)) {
+            debugPrint('[InAppWebView] Denied WebRTC permission for non-portal origin: $originStr');
+            return PermissionResponse(
+              resources: request.resources,
+              action: PermissionResponseAction.DENY,
+            );
+          }
+          // Grant camera and microphone access to the official web portal automatically
           return PermissionResponse(
             resources: request.resources,
             action: PermissionResponseAction.GRANT,
@@ -1632,7 +1910,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
             _isLoading = true;
           }
           _hasError = false;
-          _startLoadingWatchdog(resetElapsed: false);
+          if (_isLoading) {
+            _startLoadingWatchdog(resetElapsed: false);
+          }
           if (url != null) {
             _detector.evaluateUrl(url.toString());
           }
@@ -1671,11 +1951,17 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         },
         onReceivedServerTrustAuthRequest: (controller, challenge) async {
           final host = challenge.protectionSpace.host;
-          debugPrint('[InAppWebView] Auto-accepting SSL certificate for: $host');
+          if (EnvConfig.isReleaseHardened) {
+            debugPrint('[InAppWebView] Rejected untrusted SSL certificate in Release build for: $host');
+            return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.CANCEL);
+          }
+          debugPrint('[InAppWebView] [DEV] Auto-accepting SSL certificate for: $host');
           return ServerTrustAuthResponse(action: ServerTrustAuthResponseAction.PROCEED);
         },
         shouldAllowDeprecatedTLS: (controller, challenge) async {
-          return ShouldAllowDeprecatedTLSAction.ALLOW;
+          return EnvConfig.isReleaseHardened
+              ? ShouldAllowDeprecatedTLSAction.CANCEL
+              : ShouldAllowDeprecatedTLSAction.ALLOW;
         },
         onReceivedHttpError: (controller, request, errorResponse) {
           debugPrint('[InAppWebView] HTTP Error ${errorResponse.statusCode}: ${errorResponse.reasonPhrase} on ${request.url}');
@@ -1709,6 +1995,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
               return;
             }
             _webViewController = null;
+            _mainWebViewId = null;
             _hasLoadedSuccessfully = false;
             _isLoading = true;
             _loadProgress = 0.0;
@@ -1773,7 +2060,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
             _hasError = false;
             _isLoading = true;
             _loadProgress = 0.0;
-            Future<void>.delayed(retryDelay, () {
+            _autoRetryTimer?.cancel();
+            _autoRetryTimer = Timer(retryDelay, () {
               if (mounted) {
                 unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
               }
@@ -1810,221 +2098,281 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
             children: [
               // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
               // Scope AssessmentMode rebuilds strictly to the top bar so switching Normal <-> Exam
-              // never rebuilds the InAppWebView widget tree. Visual appearance stays 100% identical.
-              ValueListenableBuilder<AssessmentMode>(
-                valueListenable: _kioskService.modeNotifier,
-                builder: (context, currentMode, _) {
-                  if (_isMobile) {
-                    return _buildMobileTopBar(currentMode);
-                  }
-                  return _buildDesktopMenuBar(currentMode);
-                },
-              ),
-              Expanded(
-                child: KeyboardListener(
-                  focusNode: _keyboardFocusNode,
-                  autofocus: false,
-                  onKeyEvent: (event) {
-                    // Shortcut Ctrl + Shift + F12 or Alt + F12 to trigger supervisor panel
-                    if (event is KeyDownEvent &&
-                        event.logicalKey == LogicalKeyboardKey.f12 &&
-                        (HardwareKeyboard.instance.isControlPressed || HardwareKeyboard.instance.isAltPressed)) {
-                      _showSupervisorDialog();
-                    }
-                  },
-                  child: Stack(
-                    children: [
-                      // Main WebView (isolated in RepaintBoundary + cached settings/scripts)
-                      _buildMainWebView(),
-
-                      // Top Linear Progress Bar during in-page navigation
-                      Positioned(
-                        top: 0,
-                        left: 0,
-                        right: 0,
-                        child: AnimatedBuilder(
-                          animation: _loadingOverlayListenable,
-                          builder: (context, _) {
-                            if (!_isLoading || _loadProgress >= 1.0) {
-                              return const SizedBox.shrink();
-                            }
-                            return LinearProgressIndicator(
-                              value: _loadProgress,
-                              minHeight: 3,
-                              backgroundColor: Colors.transparent,
-                              valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
-                            );
-                          },
-                        ),
-                      ),
-
-                      // Branded Loading Overlay (prevents blank white canvas while loading)
-                      AnimatedBuilder(
-                        animation: _loadingOverlayListenable,
+              // never rebuilds the InAppWebView widget tree. The 3px progress bar overlays the bottom
+              // edge of the bar so toggling progress NEVER shifts the native WebView2 HWND vertically.
+              Stack(
+                children: [
+                  ValueListenableBuilder<AssessmentMode>(
+                    valueListenable: _kioskService.modeNotifier,
+                    builder: (context, currentMode, _) {
+                      if (_isMobile) {
+                        return _buildMobileTopBar(currentMode);
+                      }
+                      return _buildDesktopMenuBar(currentMode);
+                    },
+                  ),
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: IgnorePointer(
+                      child: AnimatedBuilder(
+                        animation: _topProgressListenable,
                         builder: (context, _) {
-                          if (!_isLoading || _loadProgress >= 0.60) {
+                          if (!_isLoading || _loadProgress >= 1.0) {
                             return const SizedBox.shrink();
                           }
-                          return Container(
-                            color: const Color(0xFF2B2B2B),
-                            alignment: Alignment.center,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(16),
-                                  child: Image.asset(
-                                    'assets/icon/app_icon.png',
-                                    width: 72,
-                                    height: 72,
-                                    cacheWidth: 144,
-                                    cacheHeight: 144,
-                                    fit: BoxFit.contain,
-                                  ),
-                                ),
-                                const SizedBox(height: 20),
-                                const Text(
-                                  'ARA Assessment',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.bold,
-                                    letterSpacing: 0.5,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                const Text(
-                                  'Memuat portal asesmen...',
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                const SizedBox(height: 24),
-                                SizedBox(
-                                  width: 140,
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(4),
-                                    child: LinearProgressIndicator(
-                                      value: _loadProgress > 0 ? _loadProgress : null,
-                                      minHeight: 4,
-                                      backgroundColor: Colors.white12,
-                                      valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
-                                    ),
-                                  ),
-                                ),
-                                if (_loadingElapsedSeconds >= 5) ...[
-                                  const SizedBox(height: 20),
-                                  OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: Colors.white,
-                                      side: const BorderSide(color: Colors.white38),
-                                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                                    ),
-                                    onPressed: () {
-                                      _autoRetryCount = 0;
-                                      unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
-                                    },
-                                    icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF00AEF0)),
-                                    label: const Text(
-                                      'Muat Ulang Sekarang',
-                                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
+                          return LinearProgressIndicator(
+                            value: _loadProgress,
+                            minHeight: 3,
+                            backgroundColor: Colors.transparent,
+                            valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
                           );
                         },
                       ),
+                    ),
+                  ),
+                ],
+              ),
+              // Security Violation Alert Banner (placed in Column so native Windows WebView2
+              // child HWND never occludes the warning; 0px height when no alert is active).
+              ValueListenableBuilder<String?>(
+                valueListenable: _kioskService.securityAlertNotifier,
+                builder: (context, alertMessage, _) {
+                  if (alertMessage == null) return const SizedBox.shrink();
+                  return Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade900.withValues(alpha: 0.96),
+                      border: const Border(
+                        bottom: BorderSide(color: Colors.redAccent, width: 1.5),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.warning_amber_rounded, color: Colors.yellowAccent, size: 22),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            alertMessage,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+              Expanded(
+                child: Stack(
+                  children: [
+                    // Main WebView (isolated in RepaintBoundary + cached settings/scripts)
+                    _buildMainWebView(),
 
-                      // Offline / Error Overlay
-                      AnimatedBuilder(
-                        animation: _errorOverlayListenable,
-                        builder: (context, _) {
-                          if (!_hasError) return const SizedBox.shrink();
-                          return Container(
-                            color: const Color(0xFF1E1E2E),
-                            alignment: Alignment.center,
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                const Icon(Icons.wifi_off_rounded, size: 64, color: Colors.redAccent),
-                                const SizedBox(height: 16),
-                                const Text(
-                                  'Gagal Membuka Halaman ARA Assessment',
-                                  style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
+                    // Branded Loading Overlay (prevents blank canvas while loading)
+                    AnimatedBuilder(
+                      animation: _loadingOverlayListenable,
+                      builder: (context, _) {
+                        if (!_isLoading || _loadProgress >= 0.60) {
+                          return const SizedBox.shrink();
+                        }
+                        return Container(
+                          color: const Color(0xFF2B2B2B),
+                          alignment: Alignment.center,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(16),
+                                child: Image.asset(
+                                  'assets/icon/app_icon.png',
+                                  width: 72,
+                                  height: 72,
+                                  cacheWidth: 144,
+                                  cacheHeight: 144,
+                                  fit: BoxFit.contain,
                                 ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  _errorMessage.isNotEmpty
-                                      ? _errorMessage
-                                      : 'Periksa koneksi internet Anda lalu coba lagi.',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(color: Colors.white70, fontSize: 14),
+                              ),
+                              const SizedBox(height: 20),
+                              const Text(
+                                'ARA Assessment',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 0.5,
                                 ),
-                                const SizedBox(height: 24),
-                                ElevatedButton.icon(
-                                  style: ElevatedButton.styleFrom(
-                                    backgroundColor: const Color(0xFF605CA8),
-                                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Memuat portal asesmen...',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 24),
+                              SizedBox(
+                                width: 140,
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: LinearProgressIndicator(
+                                    value: _loadProgress > 0 ? _loadProgress : null,
+                                    minHeight: 4,
+                                    backgroundColor: Colors.white12,
+                                    valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF00AEF0)),
+                                  ),
+                                ),
+                              ),
+                              if (_loadingElapsedSeconds >= 5) ...[
+                                const SizedBox(height: 20),
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.white,
+                                    side: const BorderSide(color: Colors.white38),
+                                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                                   ),
                                   onPressed: () {
                                     _autoRetryCount = 0;
                                     unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
                                   },
-                                  icon: const Icon(Icons.refresh, color: Colors.white),
-                                  label: const Text('Coba Lagi', style: TextStyle(color: Colors.white)),
+                                  icon: const Icon(Icons.refresh_rounded, size: 16, color: Color(0xFF00AEF0)),
+                                  label: const Text(
+                                    'Muat Ulang Sekarang',
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+
+                    // Elevated / UIPI-Protected Window Privacy Curtain
+                    // Hides exam questions while an elevated admin window (e.g. Server Manager)
+                    // stays open in front so participants cannot view questions side-by-side.
+                    ValueListenableBuilder<String?>(
+                      valueListenable: _kioskService.elevatedWindowBlockingNotifier,
+                      builder: (context, blockingMsg, _) {
+                        if (blockingMsg == null) return const SizedBox.shrink();
+                        return Container(
+                          color: const Color(0xFF1E1E2E),
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.all(28),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 520),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.gpp_maybe_rounded, size: 64, color: Colors.redAccent),
+                                const SizedBox(height: 16),
+                                const Text(
+                                  'Sesi Ujian Dijeda Sementara',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 19,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  blockingMsg,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 13.5,
+                                    height: 1.5,
+                                  ),
                                 ),
                               ],
                             ),
-                          );
-                        },
-                      ),
+                          ),
+                        );
+                      },
+                    ),
 
-                      // Security Violation Alert Toast / Banner
-                      Positioned(
-                        top: 16,
-                        left: 32,
-                        right: 32,
-                        child: ValueListenableBuilder<String?>(
-                          valueListenable: _kioskService.securityAlertNotifier,
-                          builder: (context, alertMessage, _) {
-                            if (alertMessage == null) return const SizedBox.shrink();
-                            return Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-                              decoration: BoxDecoration(
-                                color: Colors.red.shade900.withValues(alpha: 0.95),
-                                borderRadius: BorderRadius.circular(10),
-                                boxShadow: const [
-                                  BoxShadow(color: Colors.black54, blurRadius: 10, offset: Offset(0, 4)),
-                                ],
-                                border: Border.all(color: Colors.redAccent, width: 1.5),
+                    // Offline / Error Overlay
+                    AnimatedBuilder(
+                      animation: _errorOverlayListenable,
+                      builder: (context, _) {
+                        if (!_hasError) return const SizedBox.shrink();
+                        return Container(
+                          color: const Color(0xFF1E1E2E),
+                          alignment: Alignment.center,
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.wifi_off_rounded, size: 64, color: Colors.redAccent),
+                              const SizedBox(height: 16),
+                              const Text(
+                                'Gagal Membuka Halaman ARA Assessment',
+                                style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold),
                               ),
-                              child: Row(
-                                children: [
-                                  const Icon(Icons.warning_amber_rounded, color: Colors.yellowAccent, size: 28),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: Text(
-                                      alertMessage,
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ],
+                              const SizedBox(height: 8),
+                              Text(
+                                _errorMessage.isNotEmpty
+                                    ? _errorMessage
+                                    : 'Periksa koneksi internet Anda lalu coba lagi.',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: Colors.white70, fontSize: 14),
                               ),
-                            );
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
+                              const SizedBox(height: 24),
+                              ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF605CA8),
+                                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                                ),
+                                onPressed: () {
+                                  _autoRetryCount = 0;
+                                  unawaited(_reloadOrLoadTargetUrl(forceLoadUrl: true));
+                                },
+                                icon: const Icon(Icons.refresh, color: Colors.white),
+                                label: const Text('Coba Lagi', style: TextStyle(color: Colors.white)),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
+              ),
+              // Windows Status Toast Strip (placed below WebView in Column so native HWND
+              // never hides Office/Camera feedback; 0px height when idle).
+              ValueListenableBuilder<({String message, Color color, IconData icon})?>(
+                valueListenable: _windowsStatusBannerNotifier,
+                builder: (context, status, _) {
+                  if (status == null) return const SizedBox.shrink();
+                  return Container(
+                    width: double.infinity,
+                    color: status.color,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                    child: Row(
+                      children: [
+                        Icon(status.icon, color: Colors.white, size: 17),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            status.message,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
               ),
             ],
           ),
@@ -2159,58 +2507,55 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       ),
       child: Row(
         children: [
-          // Logo & Title
-          GestureDetector(
-            onDoubleTap: _showSupervisorDialog,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(4),
-                  child: Image.asset(
-                    'assets/icon/app_icon.png',
-                    width: 22,
-                    height: 22,
-                    cacheWidth: 66,
-                    cacheHeight: 66,
-                    fit: BoxFit.contain,
-                  ),
+          // Logo & Title (no hidden supervisor tap/double-tap backdoor)
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: Image.asset(
+                  'assets/icon/app_icon.png',
+                  width: 22,
+                  height: 22,
+                  cacheWidth: 66,
+                  cacheHeight: 66,
+                  fit: BoxFit.contain,
                 ),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'ARA Assessment',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.3,
+                ),
+              ),
+              if (!EnvConfig.isReleaseHardened && _kioskService.isDevMode) ...[
                 const SizedBox(width: 8),
-                const Text(
-                  'ARA Assessment',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    letterSpacing: 0.3,
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: EnvConfig().isLocal ? Colors.blue.shade900 : Colors.teal.shade900,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: EnvConfig().isLocal ? Colors.blueAccent : Colors.tealAccent,
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Text(
+                    EnvConfig().isLocal ? 'LOCAL' : 'PROD',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 9,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.5,
+                    ),
                   ),
                 ),
-                if (_kioskService.isDevMode) ...[
-                  const SizedBox(width: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: EnvConfig().isLocal ? Colors.blue.shade900 : Colors.teal.shade900,
-                      borderRadius: BorderRadius.circular(4),
-                      border: Border.all(
-                        color: EnvConfig().isLocal ? Colors.blueAccent : Colors.tealAccent,
-                        width: 0.8,
-                      ),
-                    ),
-                    child: Text(
-                      EnvConfig().isLocal ? 'LOCAL' : 'PROD',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 9,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 0.5,
-                      ),
-                    ),
-                  ),
-                ],
               ],
-            ),
+            ],
           ),
           const Spacer(),
 
@@ -2239,34 +2584,31 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           // Utilities Dropdown Menu
           _buildUtilitiesButton(),
 
-          // Exam Mode Indicator Badge
+          // Exam Mode Indicator Badge (pure indicator — no tap bypass)
           if (isExam) ...[
             const SizedBox(width: 8),
-            GestureDetector(
-              onTap: _showSupervisorDialog,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.red.shade900.withValues(alpha: 0.9),
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: Colors.redAccent, width: 0.8),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.lock, size: 11, color: Colors.white),
-                    SizedBox(width: 4),
-                    Text(
-                      'EXAM',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 9,
-                        fontWeight: FontWeight.bold,
-                        letterSpacing: 0.5,
-                      ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.red.shade900.withValues(alpha: 0.9),
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(color: Colors.redAccent, width: 0.8),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.lock, size: 11, color: Colors.white),
+                  SizedBox(width: 4),
+                  Text(
+                    'EXAM',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 9,
+                      fontWeight: FontWeight.bold,
+                      letterSpacing: 0.5,
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ],
@@ -2302,50 +2644,104 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           // Force Camera Button (top-left right next to Refresh)
           _buildDesktopForceCameraButton(),
 
-          // Dev Mode Controls
-          if (_kioskService.isDevMode) _buildDesktopDevControls(),
+          // Dev Mode Controls (debug/dev builds only)
+          if (!EnvConfig.isReleaseHardened && _kioskService.isDevMode) _buildDesktopDevControls(),
 
           const Spacer(),
 
-          // Exam Mode Indicator Badge on Right
+          // Exam Mode Indicator Badge on Right (pure status badge — no double-click backdoor;
+          // omit below-bar Flutter Tooltip on live Windows native HWND where it would clip behind WebView2).
           if (isExam) ...[
-            Tooltip(
-              message: 'Mode Ujian Aktif: Akses Word & PPT via Menu Utilities (Double-click untuk panel pengawas)',
-              child: GestureDetector(
-                onDoubleTap: _showSupervisorDialog,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: Colors.red.shade900.withValues(alpha: 0.9),
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: Colors.redAccent, width: 0.8),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.lock, size: 11, color: Colors.white),
-                      SizedBox(width: 4),
-                      Text(
-                        'MODE UJIAN AKTIF',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 9,
-                          fontWeight: FontWeight.bold,
-                          letterSpacing: 0.5,
-                        ),
-                      ),
-                    ],
-                  ),
+            () {
+              final examBadge = Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.red.shade900.withValues(alpha: 0.9),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.redAccent, width: 0.8),
                 ),
-              ),
-            ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.lock, size: 11, color: Colors.white),
+                    SizedBox(width: 4),
+                    Text(
+                      'MODE UJIAN AKTIF',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 9,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 0.5,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+              return _usesWindowsNativeHwnd
+                  ? examBadge
+                  : Tooltip(
+                      message: 'Mode Ujian Aktif: Akses Word & PPT via Menu Utilities',
+                      child: examBadge,
+                    );
+            }(),
           ],
         ],
       ),
     );
   }
 
+  Future<void> _openNativeWindowsUtilitiesMenu() async {
+    double menuX = 8.0;
+    double menuY = 30.0;
+    final ctx = _desktopUtilitiesButtonKey.currentContext;
+    if (ctx != null) {
+      final box = ctx.findRenderObject() as RenderBox?;
+      if (box != null && box.hasSize) {
+        final dpr = MediaQuery.devicePixelRatioOf(ctx);
+        final topLeft = box.localToGlobal(Offset.zero);
+        menuX = topLeft.dx * dpr;
+        menuY = (topLeft.dy + box.size.height) * dpr;
+      }
+    }
+    final selected = await _kioskService.showWindowsUtilitiesMenu(x: menuX, y: menuY);
+    if (selected != null && selected.isNotEmpty) {
+      await _handleLaunchOffice(selected);
+    }
+  }
+
   Widget _buildDesktopUtilitiesMenu() {
+    const utilitiesButtonContent = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(Icons.apps_rounded, size: 14, color: Colors.white),
+        SizedBox(width: 5),
+        Text(
+          'Utilities',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+            letterSpacing: 0.2,
+          ),
+        ),
+        SizedBox(width: 2),
+        Icon(Icons.arrow_drop_down, size: 14, color: Colors.white70),
+      ],
+    );
+
+    // On live Windows (native child HWND WebView2), display a native dark TrackPopupMenuEx
+    // so the dropdown floats cleanly above the live WebView2 page without hiding or flickering it.
+    if (_usesWindowsNativeHwnd) {
+      return KeyedSubtree(
+        key: _desktopUtilitiesButtonKey,
+        child: _DesktopHoverButton(
+          tooltip: null,
+          onTap: () => unawaited(_openNativeWindowsUtilitiesMenu()),
+          child: utilitiesButtonContent,
+        ),
+      );
+    }
+
     return Theme(
       data: Theme.of(context).copyWith(
         cardColor: const Color(0xFF1E1E1E),
@@ -2364,24 +2760,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         onSelected: _handleLaunchOffice,
         child: const _DesktopHoverButton(
           tooltip: 'Utilities (Word, PowerPoint)',
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.apps_rounded, size: 14, color: Colors.white),
-              SizedBox(width: 5),
-              Text(
-                'Utilities',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  letterSpacing: 0.2,
-                ),
-              ),
-              SizedBox(width: 2),
-              Icon(Icons.arrow_drop_down, size: 14, color: Colors.white70),
-            ],
-          ),
+          child: utilitiesButtonContent,
         ),
         itemBuilder: (ctx) => [
           const PopupMenuItem(
@@ -2445,7 +2824,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
 
   Widget _buildDesktopRefreshButton() {
     return _DesktopHoverButton(
-      tooltip: 'Refresh Halaman (${Platform.isWindows ? "F5 / Ctrl+R" : "Muat ulang"})',
+      tooltip: _usesWindowsNativeHwnd
+          ? null
+          : 'Refresh Halaman (${Platform.isWindows ? "F5 / Ctrl+R" : "Muat ulang"})',
       onTap: _handleRefresh,
       child: const Row(
         mainAxisSize: MainAxisSize.min,
@@ -2468,7 +2849,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
 
   Widget _buildDesktopForceCameraButton() {
     return _DesktopHoverButton(
-      tooltip: 'Force Kamera: Paksa aktifkan izin kamera Windows/WebView & pilih webcam',
+      tooltip: _usesWindowsNativeHwnd
+          ? null
+          : 'Force Kamera: Paksa aktifkan izin kamera Windows/WebView & pilih webcam',
       onTap: _handleForceCamera,
       child: const Row(
         mainAxisSize: MainAxisSize.min,
@@ -2490,7 +2873,15 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
   }
 
   Future<Map<String, dynamic>> _runCameraDiagnostics({bool elevateIfBlocked = false}) async {
-    Map<String, dynamic> osStatus = {'hkcuAllowed': true, 'hklmBlocked': false, 'subkeysUpdated': 0};
+    Map<String, dynamic> osStatus = const {
+      'hkcuAllowed': true,
+      'hklmBlocked': false,
+      'hklmConsentBlocked': false,
+      'groupPolicyBlocked': false,
+      'uacCancelled': false,
+      'timedOut': false,
+      'subkeysUpdated': 0,
+    };
     if (_isWindows) {
       osStatus = await _kioskService.forceWindowsCameraAccess(elevateIfBlocked: elevateIfBlocked);
     } else if (_isMobile) {
@@ -2506,9 +2897,12 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
 
     if (controller != null) {
       try {
-        await controller.evaluateJavascript(source: _buildCameraCompatibilityScript());
-        final result = await controller.callAsyncJavaScript(
-          functionBody: '''
+        await controller
+            .evaluateJavascript(source: _buildCameraCompatibilityScript())
+            .timeout(const Duration(seconds: 3));
+        final result = await controller
+            .callAsyncJavaScript(
+              functionBody: '''
             try {
               if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
                 return JSON.stringify({
@@ -2572,7 +2966,8 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
               });
             }
           ''',
-        );
+            )
+            .timeout(const Duration(seconds: 5));
 
         final rawJson = result?.value?.toString() ?? '';
         if (rawJson.isNotEmpty) {
@@ -2592,6 +2987,9 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                 .toList();
           }
         }
+      } on TimeoutException {
+        errorName = 'CameraProbeTimeout';
+        errorMessage = 'Perangkat kamera tidak merespons dalam 5 detik. Pastikan webcam terpasang atau aktif di perangkat ini.';
       } catch (e) {
         errorName = 'WebViewBridgeError';
         errorMessage = e.toString();
@@ -2611,9 +3009,21 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
     };
   }
 
-  String _explainCameraError(String errorName, String errorMessage, bool hklmBlocked) {
+  String _explainCameraError(
+    String errorName,
+    String errorMessage, {
+    required bool hklmBlocked,
+    required bool groupPolicyBlocked,
+    required bool uacCancelled,
+  }) {
+    if (groupPolicyBlocked) {
+      return 'Akses kamera dinonaktifkan oleh kebijakan sistem Windows (Group Policy / Administrator IT). Hubungi administrator perangkat atau pengawas ujian.';
+    }
+    if (uacCancelled) {
+      return 'Konfirmasi Administrator (UAC) dibatalkan. Anda dapat membuka "Pengaturan Privasi Kamera Windows" atau menghubungi administrator.';
+    }
     if (hklmBlocked) {
-      return 'Izin kamera diblokir di level Sistem Windows (HKLM / Administrator). Klik tombol "Buka Kunci Sistem (Admin)" atau aktifkan lewat "Pengaturan Kamera Windows".';
+      return 'Izin kamera diblokir di level Sistem Windows (HKLM / Administrator). Klik tombol "Buka Kunci Kamera Sistem Windows (Admin / UAC)" atau aktifkan lewat "Pengaturan Privasi Kamera Windows".';
     }
     final lower = '$errorName $errorMessage'.toLowerCase();
     if (lower.contains('notreadable') || lower.contains('trackstarterror') || lower.contains('in use')) {
@@ -2658,48 +3068,71 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
       }
     }
     await _reloadOrLoadTargetUrl();
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: const Row(
-              children: [
-                Icon(Icons.videocam_rounded, color: Colors.white, size: 18),
-                SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Izin kamera berhasil dipaksa AKTIF & halaman sedang dimuat ulang.',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                ),
-              ],
-            ),
-            backgroundColor: Colors.teal.shade800,
-            duration: const Duration(seconds: 3),
-          ),
-        );
-    }
+    _showStatusFeedback(
+      'Izin kamera berhasil dipaksa AKTIF & halaman sedang dimuat ulang.',
+      backgroundColor: Colors.teal.shade800,
+      icon: Icons.videocam_rounded,
+    );
   }
 
   Future<void> _handleForceCamera() async {
     if (!mounted) return;
 
-    Map<String, dynamic> diag = await _runCameraDiagnostics();
-    if (!mounted) return;
-
+    Map<String, dynamic> diag = const {
+      'hkcuAllowed': true,
+      'hklmBlocked': false,
+      'hklmConsentBlocked': false,
+      'groupPolicyBlocked': false,
+      'uacCancelled': false,
+      'timedOut': false,
+      'streamOk': false,
+      'errorName': '',
+      'errorMessage': '',
+      'activeCameraLabel': '',
+      'cameras': <Map<String, String>>[],
+    };
     String selectedCamId = _preferredCameraDeviceId ?? '';
-    bool isChecking = false;
+    bool isChecking = true;
+    bool hasStartedInitialCheck = false;
 
-    await showDialog<void>(
+    await _withWebViewOverlaySuspended(() => showDialog<void>(
       context: context,
       useRootNavigator: true,
       barrierDismissible: true,
       builder: (ctx) {
         return StatefulBuilder(
           builder: (ctx, setDialogState) {
+            if (!hasStartedInitialCheck) {
+              hasStartedInitialCheck = true;
+              unawaited(
+                _runCameraDiagnostics().then((initialDiag) {
+                  if (ctx.mounted) {
+                    setDialogState(() {
+                      diag = initialDiag;
+                      isChecking = false;
+                    });
+                  }
+                }).catchError((Object e) {
+                  if (ctx.mounted) {
+                    setDialogState(() {
+                      diag = {
+                        ...diag,
+                        'streamOk': false,
+                        'errorName': 'DiagnosticsError',
+                        'errorMessage': e.toString(),
+                      };
+                      isChecking = false;
+                    });
+                  }
+                }),
+              );
+            }
+
             final bool streamOk = diag['streamOk'] == true;
             final bool hklmBlocked = diag['hklmBlocked'] == true;
+            final bool hklmConsentBlocked = diag['hklmConsentBlocked'] == true;
+            final bool groupPolicyBlocked = diag['groupPolicyBlocked'] == true;
+            final bool uacCancelled = diag['uacCancelled'] == true;
             final String errorName = (diag['errorName'] ?? '').toString();
             final String errorMessage = (diag['errorMessage'] ?? '').toString();
             final String activeCameraLabel = (diag['activeCameraLabel'] ?? '').toString();
@@ -2735,32 +3168,48 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                         width: double.infinity,
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: streamOk
-                              ? Colors.green.shade900.withValues(alpha: 0.35)
-                              : Colors.orange.shade900.withValues(alpha: 0.35),
+                          color: isChecking
+                              ? Colors.blueGrey.shade900.withValues(alpha: 0.45)
+                              : (streamOk
+                                  ? Colors.green.shade900.withValues(alpha: 0.35)
+                                  : Colors.orange.shade900.withValues(alpha: 0.35)),
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(
-                            color: streamOk ? Colors.greenAccent : Colors.orangeAccent,
+                            color: isChecking
+                                ? const Color(0xFF00AEF0)
+                                : (streamOk ? Colors.greenAccent : Colors.orangeAccent),
                             width: 1,
                           ),
                         ),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(
-                              streamOk ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
-                              color: streamOk ? Colors.greenAccent : Colors.orangeAccent,
-                              size: 20,
-                            ),
+                            if (isChecking)
+                              const Padding(
+                                padding: EdgeInsets.only(top: 2),
+                                child: SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00E5FF)),
+                                ),
+                              )
+                            else
+                              Icon(
+                                streamOk ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
+                                color: streamOk ? Colors.greenAccent : Colors.orangeAccent,
+                                size: 20,
+                              ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    streamOk
-                                        ? 'Kamera Siap Digunakan!'
-                                        : 'Perlu Pemaksaan / Penyesuaian Kamera',
+                                    isChecking
+                                        ? 'Memeriksa izin & perangkat kamera...'
+                                        : (streamOk
+                                            ? 'Kamera Siap Digunakan!'
+                                            : 'Perlu Pemaksaan / Penyesuaian Kamera'),
                                     style: const TextStyle(
                                       color: Colors.white,
                                       fontSize: 13,
@@ -2769,9 +3218,17 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                                   ),
                                   const SizedBox(height: 4),
                                   Text(
-                                    streamOk
-                                        ? 'Izin kamera Windows & WebView sudah ALLOW${activeCameraLabel.isNotEmpty ? " ($activeCameraLabel)" : ""}. Klik "Paksa Aktifkan & Muat Ulang" jika tampilan kamera di halaman belum muncul.'
-                                        : _explainCameraError(errorName, errorMessage, hklmBlocked),
+                                    isChecking
+                                        ? 'Pemeriksaan berjalan di latar belakang tanpa menghentikan aplikasi.'
+                                        : (streamOk
+                                            ? 'Izin kamera Windows & WebView sudah ALLOW${activeCameraLabel.isNotEmpty ? " ($activeCameraLabel)" : ""}. Klik "Paksa Aktifkan & Muat Ulang" jika tampilan kamera di halaman belum muncul.'
+                                            : _explainCameraError(
+                                                errorName,
+                                                errorMessage,
+                                                hklmBlocked: hklmBlocked,
+                                                groupPolicyBlocked: groupPolicyBlocked,
+                                                uacCancelled: uacCancelled,
+                                              )),
                                     style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
                                   ),
                                 ],
@@ -2780,7 +3237,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                           ],
                         ),
                       ),
-                      if (_isWindows && hklmBlocked) ...[
+                      if (!isChecking && _isWindows && hklmConsentBlocked && !groupPolicyBlocked) ...[
                         const SizedBox(height: 12),
                         SizedBox(
                           width: double.infinity,
@@ -2851,7 +3308,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                           ],
                         ),
                       ),
-                      if (cameras.isEmpty)
+                      if (!isChecking && cameras.isEmpty)
                         const Padding(
                           padding: EdgeInsets.only(top: 4, left: 6),
                           child: Text(
@@ -2859,21 +3316,30 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
                             style: TextStyle(color: Colors.white54, fontSize: 11.5),
                           ),
                         ),
-                      if (_isWindows) ...[
+                      if (_isWindows && !isChecking && !streamOk) ...[
                         const SizedBox(height: 10),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: TextButton.icon(
-                            onPressed: () {
-                              unawaited(_kioskService.openWindowsCameraPrivacySettings());
-                            },
-                            icon: const Icon(Icons.settings_rounded, size: 16, color: Colors.white70),
-                            label: const Text(
-                              'Buka Pengaturan Privasi Kamera Windows',
-                              style: TextStyle(color: Colors.white70, fontSize: 12),
+                        if (_kioskService.currentMode == AssessmentMode.normal)
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                              onPressed: () {
+                                unawaited(_kioskService.openWindowsCameraPrivacySettings());
+                              },
+                              icon: const Icon(Icons.settings_rounded, size: 16, color: Colors.white70),
+                              label: const Text(
+                                'Buka Pengaturan Privasi Kamera Windows',
+                                style: TextStyle(color: Colors.white70, fontSize: 12),
+                              ),
+                            ),
+                          )
+                        else
+                          const Padding(
+                            padding: EdgeInsets.only(left: 6),
+                            child: Text(
+                              'Pengaturan Privasi Windows dinonaktifkan selama sesi ujian berlangsung demi keamanan.',
+                              style: TextStyle(color: Colors.white54, fontSize: 11.5, height: 1.35),
                             ),
                           ),
-                        ),
                       ],
                     ],
                   ),
@@ -2933,7 +3399,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
           },
         );
       },
-    );
+    ));
   }
 
   Widget _buildDesktopDevControls() {
@@ -3000,7 +3466,7 @@ class _WebViewScreenState extends State<WebViewScreen> with WindowListener, Widg
         const SizedBox(width: 4),
         _DesktopHoverButton(
           tooltip: 'Buka panel pengawas ujian (F12)',
-          onTap: _showSupervisorDialog,
+          onTap: () => unawaited(_requestSupervisorPanel()),
           child: const Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -3083,5 +3549,203 @@ class _DesktopHoverButtonState extends State<_DesktopHoverButton> {
     }
 
     return widgetChild;
+  }
+}
+
+class _SupervisorPinDialog extends StatefulWidget {
+  final SupervisorAuthService auth;
+
+  const _SupervisorPinDialog({required this.auth});
+
+  @override
+  State<_SupervisorPinDialog> createState() => _SupervisorPinDialogState();
+}
+
+class _SupervisorPinDialogState extends State<_SupervisorPinDialog> {
+  final TextEditingController _pinController = TextEditingController();
+  String? _errorText;
+  bool _isVerifying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initialLockout = widget.auth.currentLockoutRemaining;
+    if (initialLockout != null) {
+      _errorText =
+          'Terlalu banyak percobaan gagal. Coba lagi dalam ${initialLockout.inSeconds} detik.';
+    }
+  }
+
+  @override
+  void dispose() {
+    _pinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submitPin() async {
+    if (_isVerifying) return;
+    setState(() {
+      _isVerifying = true;
+      _errorText = null;
+    });
+    final res = await widget.auth.verifyPinAsync(_pinController.text);
+    if (!mounted) return;
+    if (res.isVerified) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+    _pinController.clear();
+    setState(() {
+      _isVerifying = false;
+      switch (res.status) {
+        case SupervisorPinVerificationStatus.lockedOut:
+          final secs = (res.lockoutRemaining?.inSeconds ?? 60).clamp(1, 3600);
+          _errorText = 'Terlalu banyak percobaan gagal. Coba lagi dalam $secs detik.';
+          break;
+        case SupervisorPinVerificationStatus.invalidPin:
+          _errorText = 'PIN Pengawas salah. Sisa percobaan: ${res.remainingAttempts}.';
+          break;
+        case SupervisorPinVerificationStatus.notConfigured:
+          _errorText = 'Panel pengawas tidak diaktifkan pada build rilis ini.';
+          break;
+        case SupervisorPinVerificationStatus.verified:
+          break;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1E1E2E),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: const Row(
+        children: [
+          Icon(Icons.lock_outline_rounded, color: Colors.amber, size: 22),
+          SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Autentikasi Pengawas',
+              style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Masukkan PIN Pengawas untuk membuka panel darurat.',
+              style: TextStyle(color: Colors.white70, fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _pinController,
+              autofocus: true,
+              obscureText: true,
+              enableSuggestions: false,
+              autocorrect: false,
+              style: const TextStyle(color: Colors.white, letterSpacing: 4),
+              decoration: InputDecoration(
+                hintText: 'PIN Pengawas',
+                hintStyle: const TextStyle(color: Colors.white38, letterSpacing: 0),
+                filled: true,
+                fillColor: Colors.white10,
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                errorText: _errorText,
+                errorMaxLines: 2,
+              ),
+              onSubmitted: (_) => _submitPin(),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Batal', style: TextStyle(color: Colors.white70)),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF00AEF0),
+            foregroundColor: Colors.white,
+          ),
+          onPressed: _submitPin,
+          child: const Text('Verifikasi'),
+        ),
+      ],
+    );
+  }
+}
+
+class _JsPromptDialog extends StatefulWidget {
+  const _JsPromptDialog({
+    required this.message,
+    required this.defaultValue,
+  });
+
+  final String message;
+  final String defaultValue;
+
+  @override
+  State<_JsPromptDialog> createState() => _JsPromptDialogState();
+}
+
+class _JsPromptDialogState extends State<_JsPromptDialog> {
+  late final TextEditingController _textController;
+
+  @override
+  void initState() {
+    super.initState();
+    _textController = TextEditingController(text: widget.defaultValue);
+  }
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1E1E2E),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      title: Text(
+        widget.message.isNotEmpty ? widget.message : 'Masukkan Input',
+        style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: TextField(
+          controller: _textController,
+          autofocus: true,
+          style: const TextStyle(color: Colors.white),
+          decoration: InputDecoration(
+            filled: true,
+            fillColor: Colors.white10,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+          ),
+          onSubmitted: (val) => Navigator.of(context).pop(val),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(null),
+          child: const Text('Batal', style: TextStyle(color: Colors.white70)),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF00AEF0),
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () => Navigator.of(context).pop(_textController.text),
+          child: const Text('OK'),
+        ),
+      ],
+    );
   }
 }

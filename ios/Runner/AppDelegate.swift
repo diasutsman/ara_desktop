@@ -30,6 +30,7 @@ extension WKWebView {
   private static var hasInstalledSslBypass = false
 
   static func installAraSslCertificateBypass() {
+    #if DEBUG
     guard !hasInstalledSslBypass else { return }
     guard let targetClass = NSClassFromString("flutter_inappwebview_ios.InAppWebView") else {
       return
@@ -47,6 +48,7 @@ extension WKWebView {
       original: #selector(WKNavigationDelegate.webView(_:authenticationChallenge:shouldAllowDeprecatedTLS:)),
       replacement: #selector(WKWebView.ara_webView(_:authenticationChallenge:shouldAllowDeprecatedTLS:))
     )
+    #endif
   }
 
   private static func swizzleWebViewMethod(targetClass: AnyClass, original: Selector, replacement: Selector) {

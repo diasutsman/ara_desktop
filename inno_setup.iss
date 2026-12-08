@@ -4,7 +4,7 @@
 ; 2. Open this file in Inno Setup or run via scripts/build_windows.sh or scripts/build_windows.ps1
 
 #ifndef MyAppVersion
-#define MyAppVersion "1.0.8+9"
+#define MyAppVersion "1.0.9+10"
 #endif
 
 #define MyAppName "ARA Assessment"
@@ -24,24 +24,24 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
 AppCopyright=Copyright (C) 2026 {#MyAppPublisher}. All rights reserved.
-VersionInfoVersion=1.0.8.9
+VersionInfoVersion=1.0.9.10
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Desktop Installer
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoCopyright=Copyright (C) 2026 {#MyAppPublisher}. All rights reserved.
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=1.0.8.9
+VersionInfoProductVersion=1.0.9.10
 VersionInfoProductTextVersion={#MyAppVersion}
-MinVersion=6.1sp1
+MinVersion=10.0.17763
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupIconFile=windows\runner\resources\app_icon.ico
-DefaultDirName={localappdata}\Programs\{#MyAppName}
+DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=auto
 DisableProgramGroupPage=yes
-; Non-administrative install mode (install for current user only, no admin/UAC required)
+; Zero-admin install by default for student laptops; IT admins can pass /ALLUSERS for Program Files
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 OutputDir=build\windows
 OutputBaseFilename={#MyOutputBaseFilename}
 ; Non-solid LZMA2 compression avoids solid-stream heuristic AV false positives
@@ -58,7 +58,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "build\windows\x64\runner\Release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; IMPORTANT: Explicitly exclude .env and debug symbols from release installer bundles so
+; user-writable install folders never ship editable lockdown/dev configuration files.
+Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Excludes: ".env,*.env,*.pdb,*.exp,*.lib"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Microsoft Visual C++ CRT DLLs for app-local deployment (zero-admin execution)
 Source: "windows\redist\*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
@@ -78,13 +80,18 @@ var
 procedure ForceAllowNonPackagedSubkeys(const BaseKey: string);
 var
   SubKeys: TArrayOfString;
+  LowerName: string;
   I: Integer;
 begin
   if RegGetSubkeyNames(HKCU, BaseKey, SubKeys) then
   begin
     for I := 0 to GetArrayLength(SubKeys) - 1 do
     begin
-      RegWriteStringValue(HKCU, BaseKey + '\' + SubKeys[I], 'Value', 'Allow');
+      LowerName := Lowercase(SubKeys[I]);
+      if (Pos('ara_desktop', LowerName) > 0) or (Pos('msedgewebview2', LowerName) > 0) then
+      begin
+        RegWriteStringValue(HKCU, BaseKey + '\' + SubKeys[I], 'Value', 'Allow');
+      end;
     end;
   end;
 end;
@@ -156,6 +163,8 @@ begin
   begin
     // Strip Mark-of-the-Web (Zone.Identifier) stream from installed executable so Windows never prompts on launch
     DeleteFile(ExpandConstant('{app}\{#MyAppExeName}:Zone.Identifier'));
+    // Remove any leftover .env asset from earlier installations (v1.0.8 and below)
+    DeleteFile(ExpandConstant('{app}\data\flutter_assets\.env'));
     // Remove any stale app-folder WebView2 cache from older versions
     LegacyWebViewDir := ExpandConstant('{app}\{#MyAppExeName}.WebView2');
     if DirExists(LegacyWebViewDir) then DelTree(LegacyWebViewDir, True, True, True);
