@@ -1,11 +1,24 @@
 #include "win32_window.h"
 
-#include <dwmapi.h>
 #include <flutter_windows.h>
 
 #include "resource.h"
 
 namespace {
+
+using fnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+
+void SafeDwmSetWindowAttribute(HWND hwnd, DWORD attr, LPCVOID data, DWORD size) {
+  static fnDwmSetWindowAttribute pfn = []() -> fnDwmSetWindowAttribute {
+    HMODULE hDwm = ::LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hDwm) return nullptr;
+    return reinterpret_cast<fnDwmSetWindowAttribute>(
+        ::GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+  }();
+  if (pfn != nullptr) {
+    pfn(hwnd, attr, data, size);
+  }
+}
 
 /// Window attribute that enables dark mode window decorations.
 ///
@@ -282,15 +295,15 @@ void Win32Window::UpdateTheme(HWND const window) {
 
   if (result == ERROR_SUCCESS) {
     BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
+    SafeDwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                              &enable_dark_mode, sizeof(enable_dark_mode));
     if (enable_dark_mode) {
       COLORREF captionColor = RGB(43, 43, 43);
-      DwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */,
-                            &captionColor, sizeof(captionColor));
+      SafeDwmSetWindowAttribute(window, 35 /* DWMWA_CAPTION_COLOR */,
+                                &captionColor, sizeof(captionColor));
       COLORREF textColor = RGB(255, 255, 255);
-      DwmSetWindowAttribute(window, 36 /* DWMWA_TEXT_COLOR */,
-                            &textColor, sizeof(textColor));
+      SafeDwmSetWindowAttribute(window, 36 /* DWMWA_TEXT_COLOR */,
+                                &textColor, sizeof(textColor));
     }
   }
 }

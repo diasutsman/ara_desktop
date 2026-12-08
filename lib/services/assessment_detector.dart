@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import '../config/env_config.dart';
 import 'kiosk_security_service.dart';
 
 class AssessmentDetector {
@@ -184,21 +185,18 @@ class AssessmentDetector {
         }
       };
 
-      // Prevent browser-level history back navigation (popstate guard)
+      // Prevent browser-level history back navigation (popstate guard without redundant entries)
       try {
-        history.pushState(null, document.title, location.href);
+        if (!history.state || !history.state.__araGuard) {
+          history.replaceState({ __araGuard: true }, document.title, location.href);
+        }
         window.addEventListener('popstate', function() {
-          history.pushState(null, document.title, location.href);
+          history.pushState({ __araGuard: true }, document.title, location.href);
         });
       } catch (_) {}
 
-      // Listen for emergency dev keys, supervisor panel, and block browser back shortcuts
+      // Listen for emergency dev keys (ignored in release) and block browser back shortcuts
       document.addEventListener('keydown', function(e) {
-        if ((e.key === 'F12' || e.keyCode === 123) && (e.ctrlKey || e.altKey || e.shiftKey)) {
-          if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
-            window.flutter_inappwebview.callHandler('onSupervisorPanelTrigger');
-          }
-        }
         if (e.key === 'Escape' || (e.ctrlKey && (e.key === 'q' || e.key === 'Q'))) {
           if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
             window.flutter_inappwebview.callHandler('onDevExitTrigger');
@@ -237,62 +235,59 @@ class AssessmentDetector {
       function detectStateFromDOM() {
         syncExamContextFromDOM();
         var pathname = window.location.pathname.toLowerCase();
+        var segments = pathname.split('/').filter(function(s) { return s.length > 0; });
 
-        // Check if on Landing, Login, Register, Dashboard, Profile, or Verification pages (Normal mode)
-        var isNormal = pathname === '' ||
-                       pathname === '/' ||
-                       pathname === '/assess' ||
-                       pathname === '/assess/' ||
-                       pathname.indexOf('/login') !== -1 ||
-                       pathname.indexOf('/register') !== -1 ||
-                       pathname.indexOf('/dashboard') !== -1 ||
-                       pathname.indexOf('/profile') !== -1 ||
-                       pathname.indexOf('/user') !== -1 ||
-                       pathname.indexOf('/biodata') !== -1 ||
-                       pathname.indexOf('/verifikasi') !== -1 ||
-                       pathname.indexOf('/verification') !== -1 ||
-                       pathname.indexOf('/step') !== -1 ||
-                       pathname.indexOf('/instruksi') !== -1 ||
-                       pathname.indexOf('/instruction') !== -1 ||
-                       pathname.indexOf('/jadwal') !== -1 ||
-                       pathname.indexOf('/schedule') !== -1 ||
-                       pathname.indexOf('/password') !== -1 ||
-                       pathname.indexOf('/log') !== -1 ||
-                       pathname.indexOf('/account') !== -1 ||
-                       pathname.indexOf('/home') !== -1 ||
-                       pathname.indexOf('/selesai') !== -1 ||
-                       pathname.indexOf('/finish') !== -1;
+        function hasAnySegment(list) {
+          for (var i = 0; i < segments.length; i++) {
+            for (var j = 0; j < list.length; j++) {
+              if (segments[i] === list[j]) return true;
+            }
+          }
+          return false;
+        }
 
-        if (isNormal) {
+        // Explicit exit / non-exam routes (exact path segments to prevent /exam/logika or /ujian/step-1 false-normal!)
+        var isExplicitNormal = pathname === '' ||
+                               pathname === '/' ||
+                               pathname === '/assess' ||
+                               pathname === '/assess/' ||
+                               pathname === '/new_ara' ||
+                               pathname === '/new_ara/' ||
+                               hasAnySegment([
+                                 'login', 'logout', 'register', 'dashboard', 'profile',
+                                 'biodata', 'verifikasi', 'verification', 'instruksi',
+                                 'instruction', 'jadwal', 'schedule', 'password',
+                                 'pelanggaran', 'account', 'home', 'selesai', 'finish'
+                               ]);
+
+        if (isExplicitNormal) {
           reportMode('normal');
           return;
         }
 
-        // Check if page is inside an active exam session
-        var isExam = pathname.indexOf('/ujian') !== -1 ||
-                     pathname.indexOf('/exam') !== -1 ||
-                     pathname.indexOf('/soal') !== -1 ||
-                     pathname.indexOf('/cbt') !== -1 ||
-                     pathname.indexOf('/quiz') !== -1 ||
-                     pathname.indexOf('/mulai') !== -1 ||
-                     pathname.indexOf('/kerjakan') !== -1 ||
+        // Active exam routes / DOM markers take precedence over generic segments (/user, /step, /log)
+        var isExam = hasAnySegment([
+                       'ujian', 'exam', 'soal', 'cbt', 'quiz', 'mulai', 'kerjakan',
+                       'essay', 'esai', 'uraian', 'test', 'start'
+                     ]) ||
                      document.querySelector('.timer') !== null ||
-                     document.querySelector('.exam-timer') !== null;
+                     document.querySelector('.exam-timer') !== null ||
+                     document.getElementById('answerText') !== null ||
+                     document.querySelector('.cke_editor_answerText') !== null;
 
-        // Check if page contains essay-specific elements or route
-        var isEssayRoute = pathname.indexOf('/essay') !== -1 ||
-                           pathname.indexOf('/esai') !== -1 ||
-                           pathname.indexOf('/uraian') !== -1;
-
-        var hasEssayEditor = document.getElementById('answerText') !== null ||
-                             document.querySelector('.cke_editor_answerText') !== null;
-
-        if (isExam || isEssayRoute || hasEssayEditor) {
+        if (isExam) {
           reportMode('exam');
         } else {
-          // Default to normal mode when not in an active exam session
           reportMode('normal');
         }
+      }
+
+      // Neutralize window.print() so pages/scripts cannot open the native Print-to-PDF Save-As dialog
+      if (!window.__araPrintPatched) {
+        window.__araPrintPatched = true;
+        try {
+          window.print = function() {};
+        } catch (_) {}
       }
 
       var hasReportedDomReady = false;
@@ -439,18 +434,135 @@ class AssessmentDetector {
       }
       setInterval(function() {
         if (document.hidden) return;
-        notifyDomReady();
+        if (!hasReportedDomReady) notifyDomReady();
         detectStateFromDOM();
-      }, 4000);
+      }, 12000);
     })();
   """;
+
+  /// Returns true if [url] belongs to the official ARA portal host (strict HTTPS in Release;
+  /// localhost/LAN allowed in non-release debug builds).
+  static bool isAllowedPortalUrl(
+    String url, {
+    bool? releaseHardenedOverride,
+  }) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    final hardened = releaseHardenedOverride ?? EnvConfig.isReleaseHardened;
+    if (hardened) {
+      if (scheme != 'https') return false;
+    } else if (scheme != 'http' && scheme != 'https') {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    if (host == 'ara-assessment.com' || host.endsWith('.ara-assessment.com')) {
+      return true;
+    }
+    if (!hardened &&
+        (host == 'localhost' ||
+            host == '127.0.0.1' ||
+            host.startsWith('192.168.') ||
+            host.startsWith('10.'))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// Returns true when [url] maps to an active exam route.
+  static const Set<String> _explicitNormalSegments = {
+    'login',
+    'logout',
+    'register',
+    'dashboard',
+    'profile',
+    'biodata',
+    'verifikasi',
+    'verification',
+    'instruksi',
+    'instruction',
+    'jadwal',
+    'schedule',
+    'password',
+    'pelanggaran',
+    'account',
+    'home',
+    'selesai',
+    'finish',
+  };
+
+  static const Set<String> _examRouteSegments = {
+    'ujian',
+    'exam',
+    'soal',
+    'essay',
+    'esai',
+    'uraian',
+    'test',
+    'cbt',
+    'quiz',
+    'mulai',
+    'kerjakan',
+    'start',
+  };
+
+  static bool _isExplicitNormalPath(Uri uri) {
+    final path = uri.path.toLowerCase();
+    if (path == '' ||
+        path == '/' ||
+        path == '/new_ara' ||
+        path == '/new_ara/' ||
+        path == '/assess' ||
+        path == '/assess/') {
+      return true;
+    }
+    final segments = uri.pathSegments.map((s) => s.toLowerCase()).where((s) => s.isNotEmpty);
+    return segments.any(_explicitNormalSegments.contains);
+  }
+
+  static bool isExamRouteUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null) return false;
+    if (_isExplicitNormalPath(uri)) {
+      return false;
+    }
+    final segments = uri.pathSegments.map((s) => s.toLowerCase()).where((s) => s.isNotEmpty);
+    return segments.any(_examRouteSegments.contains);
+  }
 
   void registerJsHandlers(InAppWebViewController controller) {
     controller.addJavaScriptHandler(
       handlerName: 'onAssessmentStateChange',
-      callback: (args) {
+      callback: (args) async {
         if (args.isNotEmpty) {
           final modeStr = args[0].toString().toLowerCase();
+          // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+          // In release builds, verify the live WebView URL before allowing JS to downgrade
+          // Exam -> Normal mode so untrusted scripts cannot call setAraAssessmentMode('normal').
+          if (EnvConfig.isReleaseHardened &&
+              _kioskService.currentMode != AssessmentMode.normal &&
+              (modeStr == 'normal' || modeStr == 'idle')) {
+            try {
+              final currentUri = await controller.getUrl();
+              final currentUrlStr = currentUri?.toString() ?? '';
+              if (!isAllowedPortalUrl(currentUrlStr) || isExamRouteUrl(currentUrlStr)) {
+                debugPrint('[AssessmentDetector] Rejected JS downgrade to $modeStr on URL: $currentUrlStr');
+                return;
+              }
+              // Also refuse downgrade if active exam DOM markers are still present on the page
+              final hasExamDom = await controller.evaluateJavascript(
+                source:
+                    'Boolean(document.querySelector(".timer, .exam-timer, #answerText, .cke_editor_answerText"))',
+              );
+              if (hasExamDom == true || hasExamDom?.toString().toLowerCase() == 'true') {
+                debugPrint('[AssessmentDetector] Rejected JS downgrade while exam DOM markers remain active.');
+                return;
+              }
+            } catch (e) {
+              debugPrint('[AssessmentDetector] Unable to verify URL/DOM for JS downgrade ($e); keeping exam lock.');
+              return;
+            }
+          }
           debugPrint('[AssessmentDetector] JS reported mode: $modeStr');
           handleModeChange(modeStr);
         }
@@ -472,23 +584,25 @@ class AssessmentDetector {
       },
     );
 
-    controller.addJavaScriptHandler(
-      handlerName: 'onDevExitTrigger',
-      callback: (args) {
-        if (_kioskService.isDevMode) {
-          debugPrint('[AssessmentDetector] Dev exit triggered via WebView JS shortcut');
-          _kioskService.exitApp();
-        }
-      },
-    );
+    if (!EnvConfig.isReleaseHardened) {
+      controller.addJavaScriptHandler(
+        handlerName: 'onDevExitTrigger',
+        callback: (args) {
+          if (_kioskService.isDevMode) {
+            debugPrint('[AssessmentDetector] Dev exit triggered via WebView JS shortcut');
+            _kioskService.exitApp();
+          }
+        },
+      );
 
-    controller.addJavaScriptHandler(
-      handlerName: 'onSupervisorPanelTrigger',
-      callback: (args) {
-        debugPrint('[AssessmentDetector] Supervisor panel triggered via WebView JS shortcut');
-        onSupervisorRequested?.call();
-      },
-    );
+      controller.addJavaScriptHandler(
+        handlerName: 'onSupervisorPanelTrigger',
+        callback: (args) {
+          debugPrint('[AssessmentDetector] Supervisor panel triggered via WebView JS shortcut');
+          onSupervisorRequested?.call();
+        },
+      );
+    }
 
     controller.addJavaScriptHandler(
       handlerName: 'onDomReady',
@@ -511,70 +625,55 @@ class AssessmentDetector {
     );
   }
 
+  String? _lastEvaluatedUrl;
+  AssessmentMode? _lastEvaluatedMode;
+
   void evaluateUrl(String url) {
     if (_kioskService.isManualOverride) {
       debugPrint('[AssessmentDetector] Manual Mode Lock is ACTIVE. Ignoring evaluateUrl($url).');
       return;
     }
 
-    final uri = Uri.tryParse(url);
+    final normalizedUrl = url.trim();
+    if (_lastEvaluatedUrl == normalizedUrl && _lastEvaluatedMode == _kioskService.currentMode) {
+      return;
+    }
+
+    final uri = Uri.tryParse(normalizedUrl);
     if (uri == null) return;
 
     final path = uri.path.toLowerCase();
-    debugPrint('[AssessmentDetector] Evaluated URL path: $path (full: $url)');
+    debugPrint('[AssessmentDetector] Evaluated URL path: $path (full: $normalizedUrl)');
 
-    // 1. Normal / Landing / Login / Dashboard / Profile / Verification / Finished
-    if (path == '' ||
-        path == '/' ||
-        path == '/new_ara' ||
-        path == '/new_ara/' ||
-        path == '/assess' ||
-        path == '/assess/' ||
-        path.contains('/login') ||
-        path.contains('/register') ||
-        path.contains('/dashboard') ||
-        path.contains('/profile') ||
-        path.contains('/user') ||
-        path.contains('/biodata') ||
-        path.contains('/verifikasi') ||
-        path.contains('/verification') ||
-        path.contains('/step') ||
-        path.contains('/instruksi') ||
-        path.contains('/instruction') ||
-        path.contains('/jadwal') ||
-        path.contains('/schedule') ||
-        path.contains('/password') ||
-        path.contains('/log') ||
-        path.contains('/pelanggaran') ||
-        path.contains('/account') ||
-        path.contains('/home') ||
-        path.contains('/selesai') ||
-        path.contains('/finish')) {
+    // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+    // NEVER allow an untrusted / non-portal URL to unlock an active exam back to Normal mode.
+    if (_kioskService.currentMode != AssessmentMode.normal && !isAllowedPortalUrl(normalizedUrl)) {
+      debugPrint('[AssessmentDetector] Ignored non-portal URL during active exam: $normalizedUrl');
+      return;
+    }
+
+    // 1. Explicit exit / non-exam routes (exact path segments)
+    if (_isExplicitNormalPath(uri)) {
       _kioskService.setMode(AssessmentMode.normal);
+      _lastEvaluatedUrl = normalizedUrl;
+      _lastEvaluatedMode = _kioskService.currentMode;
       return;
     }
 
-    // 2. Unified Exam routes (ujian / exam / soal / essay / esai / uraian / test / cbt / quiz / mulai / kerjakan)
-    if (path.contains('/ujian') ||
-        path.contains('/exam') ||
-        path.contains('/soal') ||
-        path.contains('/essay') ||
-        path.contains('/esai') ||
-        path.contains('/uraian') ||
-        path.contains('/test') ||
-        path.contains('/cbt') ||
-        path.contains('/quiz') ||
-        path.contains('/mulai') ||
-        path.contains('/kerjakan') ||
-        path.contains('/start')) {
+    // 2. Unified Exam routes (exact path segments so /exam/logika or /ujian/step-1 stay locked)
+    if (isExamRouteUrl(normalizedUrl)) {
       _kioskService.setMode(AssessmentMode.exam);
+      _lastEvaluatedUrl = normalizedUrl;
+      _lastEvaluatedMode = _kioskService.currentMode;
       return;
     }
 
-    // 3. Safe fallback: Non-exam routes restore normal mode if currently in exam
+    // 3. Safe fallback: Non-exam portal routes restore normal mode if currently in exam
     if (_kioskService.currentMode != AssessmentMode.normal) {
       _kioskService.setMode(AssessmentMode.normal);
     }
+    _lastEvaluatedUrl = normalizedUrl;
+    _lastEvaluatedMode = _kioskService.currentMode;
   }
 
   void handleModeChange(String mode) {

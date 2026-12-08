@@ -16,11 +16,15 @@ void main() async {
   // Persist debugPrint output to a daily log file on desktop for field diagnostics.
   FileLogger.install();
 
-  // Always accept all SSL/TLS certificates globally across Dart HttpClient calls
-  HttpOverrides.global = _AraIgnoreSslHttpOverrides();
-
-  // Initialize environment configuration (.env)
+  // Initialize environment configuration (.env ignored in Release builds)
   await EnvConfig().initialize();
+
+  // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-desktop-repo-knowledge/SKILL.md):
+  // NEVER disable TLS certificate verification in Release builds! Doing so lets a
+  // non-admin user with a local HKCU proxy perform a full MITM hijack of ara-assessment.com.
+  if (!EnvConfig.isReleaseHardened) {
+    HttpOverrides.global = _AraIgnoreSslHttpOverrides();
+  }
 
   // Initialize desktop window manager if running on Desktop (Windows, macOS, Linux)
   if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {

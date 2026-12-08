@@ -1,4 +1,8 @@
 # PowerShell script for building Flutter Windows release and compiling Inno Setup installer
+param(
+    [string]$SupervisorPinHash = $env:ARA_SUPERVISOR_PIN_HASH,
+    [string]$SupervisorPinSalt = $env:ARA_SUPERVISOR_PIN_SALT
+)
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -32,10 +36,31 @@ if (Test-Path ".env") {
 
 Write-Host "==> Running Flutter build windows (release)..." -ForegroundColor Yellow
 Remove-Item -Force "build\windows\x64\runner\Debug\flutter_windows.dll" -ErrorAction SilentlyContinue
-& fvm flutter build windows --release
+$FlutterBuildArgs = @("flutter", "build", "windows", "--release")
+if (-not [string]::IsNullOrWhiteSpace($SupervisorPinHash)) {
+    $FlutterBuildArgs += "--dart-define=ARA_SUPERVISOR_PIN_HASH=$SupervisorPinHash"
+    Write-Host "==> Compile-time supervisor PIN hash provisioned via dart-define." -ForegroundColor Cyan
+} else {
+    Write-Host "==> No supervisor PIN hash provided -> supervisor panel DISABLED in Release build." -ForegroundColor Green
+}
+if (-not [string]::IsNullOrWhiteSpace($SupervisorPinSalt)) {
+    $FlutterBuildArgs += "--dart-define=ARA_SUPERVISOR_PIN_SALT=$SupervisorPinSalt"
+}
+& fvm @FlutterBuildArgs
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Flutter build windows failed with exit code $LASTEXITCODE"
     exit $LASTEXITCODE
+}
+
+# Security hardening: remove plaintext .env from Release flutter_assets so it is NEVER shipped
+$ReleaseEnvPath = "build\windows\x64\runner\Release\data\flutter_assets\.env"
+if (Test-Path $ReleaseEnvPath) {
+    Remove-Item -Force $ReleaseEnvPath
+    Write-Host "==> Removed plaintext .env from Release bundle ($ReleaseEnvPath)" -ForegroundColor Green
+}
+if (Test-Path $ReleaseEnvPath) {
+    Write-Error "Security check failed: $ReleaseEnvPath still exists in Release bundle!"
+    exit 1
 }
 
 # Clean up Release flutter_windows.dll + flutter_build unpack stamps so a subsequent

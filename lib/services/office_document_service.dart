@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:path_provider/path_provider.dart';
+import '../config/env_config.dart';
+import 'assessment_detector.dart';
 import 'kiosk_security_service.dart';
 import 'office_launcher_service.dart';
 
@@ -222,6 +224,14 @@ class OfficeDocumentService {
       );
     }
 
+    if (EnvConfig.isReleaseHardened && !AssessmentDetector.isAllowedPortalUrl(url.toString())) {
+      debugPrint('[OfficeDocument] Blocked non-portal document URL in release: $url');
+      return const OfficeLaunchResult(
+        success: false,
+        message: 'Dokumen hanya dapat diunduh dari portal resmi ARA Assessment (HTTPS).',
+      );
+    }
+
     if (_isBusy) {
       return const OfficeLaunchResult(
         success: false,
@@ -407,6 +417,9 @@ class OfficeDocumentService {
       // Follow redirects manually so cookies are re-resolved per host (never leak the
       // ara-assessment.com session cookie to a third-party redirect target).
       for (var hop = 0; hop <= _maxRedirects; hop++) {
+        if (EnvConfig.isReleaseHardened && !AssessmentDetector.isAllowedPortalUrl(currentUrl.toString())) {
+          throw HttpException('Redirect ke domain di luar portal resmi ditolak', uri: currentUrl);
+        }
         final request = await client.getUrl(currentUrl);
         request.followRedirects = false;
         final cookieHeader = await _cookieHeaderFor(currentUrl);

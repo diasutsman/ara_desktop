@@ -57,25 +57,37 @@ class FileLogger {
 
       final original = debugPrint;
       debugPrint = (String? message, {int? wrapWidth}) {
-        original(message, wrapWidth: wrapWidth);
+        // In Release desktop builds no console is attached; skip debugPrintThrottled overhead.
+        if (!kReleaseMode) {
+          original(message, wrapWidth: wrapWidth);
+        }
         if (_sink == null || exceedsDailyCap(_writtenBytes)) return;
         try {
           final line = '${DateTime.now().toIso8601String()} $message';
           _sink?.writeln(line);
           _writtenBytes += line.length + 1;
           _hasPendingWrites = true;
+          _scheduleFlush();
         } catch (_) {}
       };
-      // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
-      // Only flush to disk when new log lines were actually written to avoid idle disk wakeups.
-      _flushTimer = Timer.periodic(flushInterval, (_) {
-        if (!shouldFlushSink(hasPendingWrites: _hasPendingWrites)) return;
-        _hasPendingWrites = false;
-        _sink?.flush().catchError((Object _) {});
-      });
+      _scheduleFlush();
     } catch (e) {
       debugPrint('[FileLogger] install failed: $e');
     }
+  }
+
+  // IMPORTANT (DO NOT OVERWRITE - see .agents/skills/ara-flutter-performance-and-webview2/SKILL.md):
+  // Arm a one-shot flush timer ONLY when new log lines are buffered (zero idle periodic wakeups).
+  static void _scheduleFlush() {
+    if (_flushTimer != null || !shouldFlushSink(hasPendingWrites: _hasPendingWrites)) {
+      return;
+    }
+    _flushTimer = Timer(flushInterval, () {
+      _flushTimer = null;
+      if (!shouldFlushSink(hasPendingWrites: _hasPendingWrites)) return;
+      _hasPendingWrites = false;
+      _sink?.flush().catchError((Object _) {});
+    });
   }
 
   static void _pruneOldLogs(Directory dir) {

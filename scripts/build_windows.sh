@@ -23,7 +23,24 @@ echo "=========================================================="
 
 echo "==> Running Flutter build windows (release)..."
 rm -f "$PROJECT_ROOT/windows/flutter/ephemeral/flutter_windows.dll"* "$PROJECT_ROOT/build/windows/x64/runner/Debug/flutter_windows.dll"
-fvm flutter build windows --release
+BUILD_DEFINES=()
+if [ -n "${ARA_SUPERVISOR_PIN_HASH:-}" ]; then
+  BUILD_DEFINES+=("--dart-define=ARA_SUPERVISOR_PIN_HASH=${ARA_SUPERVISOR_PIN_HASH}")
+  echo "==> Compile-time supervisor PIN hash provisioned via dart-define."
+else
+  echo "==> No supervisor PIN hash provided -> supervisor panel DISABLED in Release build."
+fi
+if [ -n "${ARA_SUPERVISOR_PIN_SALT:-}" ]; then
+  BUILD_DEFINES+=("--dart-define=ARA_SUPERVISOR_PIN_SALT=${ARA_SUPERVISOR_PIN_SALT}")
+fi
+fvm flutter build windows --release "${BUILD_DEFINES[@]}"
+
+# Security hardening: never ship plaintext .env inside Release flutter_assets
+rm -f "$PROJECT_ROOT/build/windows/x64/runner/Release/data/flutter_assets/.env"
+if [ -f "$PROJECT_ROOT/build/windows/x64/runner/Release/data/flutter_assets/.env" ]; then
+  echo "ERROR: Security check failed — .env still exists in Release bundle!"
+  exit 1
+fi
 
 # Clean up Release flutter_windows.dll from windows/flutter/ephemeral so a subsequent
 # `fvm flutter run -d windows` (Debug mode) regenerates the Debug JIT engine DLL cleanly!
