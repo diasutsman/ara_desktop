@@ -44,17 +44,18 @@
 
 ## Critical Architectural Invariants (NEVER Regress)
 
-1. **Production URL & Loading Branding**: Default production URL is `https://ara-assessment.com/assess` (enforced in `kReleaseMode`); loading overlay MUST display **`ARA Assessment`** (never `ARA Mobile`).
-2. **Windows WebView2 Blank-Screen & CPU Safety**:
-   - Keep `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK ON` in `packages/flutter_inappwebview_windows/windows/CMakeLists.txt` WITHOUT `/arch:AVX2` (prevents Optimus cross-GPU blank `#2B2B2B` screens and Celeron/Pentium crashes).
-   - Keep **SSE2 SIMD `RGBA_to_BGRA_SSE2`** (`swizzle.h`), **`frame_dirty_` skip** (`texture_bridge_fallback.cc`), **60 FPS cap** (`texture_bridge.cc`), and **CDP gating** (no unconditional `Network.enable`; `Fetch.enable` only when `useShouldOverrideUrlLoading == true` in `in_app_webview.cpp`).
-   - Keep default WebView2 environment (`WEBVIEW2_USER_DATA_FOLDER` set in `windows/runner/main.cpp` to `%LOCALAPPDATA%\ARA Assessment\WebView2_v2`; never recreate the hanging custom Dart `WebViewEnvironment`).
+1. **Production URL, Release Hardening & Loading Branding**: Default production URL is `https://ara-assessment.com/assess` (strictly HTTPS-enforced in `kReleaseMode`); loading overlay MUST display **`ARA Assessment`** (never `ARA Mobile`). NEVER bundle `.env` into Release assets or expose unauthenticated Supervisor shortcuts (`Ctrl+F12`/`Alt+F12`/double-click) or dev/bypass/normal-unlock buttons in Release.
+2. **Windows WebView2 Direct Native Child HWND & CPU Safety**:
+   - Keep `FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON` (and `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK OFF`) in `packages/flutter_inappwebview_windows/windows/CMakeLists.txt` — eliminates CPU pixel copies across Optimus laptops, VMs (WARP), RDP, and live webcam previews.
+   - Keep **gated `AddWebResourceRequestedFilter`**, **native `ICoreWebView2::ExecuteScript`**, **CDP gating** (no `Network.enable`; `Fetch.enable` only when `useShouldOverrideUrlLoading == true`), **Release C++ console filtering**, **19-token COM cleanup**, and **off-UI-thread `shellOpen`/camera threads** (`kiosk_hook.cpp`).
+   - Keep default WebView2 environment pinned in `windows/runner/main.cpp` via `SHGetKnownFolderPath` (with HKCU/env override scrubbing, single-instance mutex, and DLL search hardening); mount Windows `InAppWebView` on Frame 1.
 3. **Zero Full-Tree Rebuilds & Zero Server Retry Storms (`lib/ui/webview_screen.dart`)**:
-   - Keep loading/progress/elapsed/error state in localized `ValueNotifier`s, scope `ValueListenableBuilder<AssessmentMode>` strictly to the top bar, isolate `InAppWebView` inside `RepaintBoundary` with cached settings/scripts, and keep `cacheWidth`/`cacheHeight` on `Image.asset`.
+   - Keep loading/progress/elapsed/error state in localized `ValueNotifier`s (`_topProgressListenable`, overlays), scope `ValueListenableBuilder<AssessmentMode>` strictly to the top bar, isolate `InAppWebView` inside `RepaintBoundary` with cached settings/scripts, keep `cacheWidth`/`cacheHeight` on `Image.asset`, and run high-iteration PBKDF2 PIN verification in `Isolate.run`.
    - Never fire duplicate `/Violation/record` POSTs: direct Dart HTTP POST runs ONLY as fallback when JS bridge fails or app is paused.
-   - Use exponential backoff + randomized jitter (`WebViewScreen.computeAutoRetryDelay`) on navigation retries and keep the Windows missing-`onLoadStart` safety timer at `>= 3500ms`.
-4. **Proctoring Watchdog & Fast-Path Safety (`lib/services/kiosk_security_service.dart`)**:
-   - `DEV_MODE=true` MUST keep the 200ms watchdog active (`DEV_BYPASS_LOCKDOWN=false`, `DEV_RECORD_VIOLATIONS=true`).
+   - Use cancellable exponential backoff + randomized jitter (`WebViewScreen.computeAutoRetryDelay`) on navigation retries and keep the Windows missing-`onLoadStart` safety timer at `>= 3500ms`.
+4. **Proctoring Watchdog, Anchored Whitelist & UIPI Safety (`lib/services/kiosk_security_service.dart`)**:
+   - Enforce drive-root anchored `isTrustedWhitelistedExecutablePath()` across ALL `_essayWhitelist` binaries; never allow user-writable folders.
+   - Use native UIPI token-elevation detection + async `ShowWindowAsync`/`SendMessageTimeoutW` (immediate latch + 30s heartbeat + privacy curtain for UIPI-elevated windows; bounded 1.5s cooldown for non-elevated windows) and never freeze the UI on Group Policy–blocked `Force Kamera`.
    - Fast-path allowed-`(HWND, PID, AssessmentMode)` caching re-verifies every 10 ticks (2s) and resets immediately on mode change or block event.
 5. **Single Standalone Installer `.exe` (No External SEB Download)**:
    - There is NO official SEB Flutter package on `pub.dev` or official Android SEB app. Do NOT add external SEB launcher dependencies that force users to download Safe Exam Browser; participants must only install our single standalone `ARA_Assessment_Setup.exe` (all kiosk/proctoring runs natively inside `ara_desktop`).

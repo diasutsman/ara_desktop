@@ -1,70 +1,64 @@
 ---
 name: ara-flutter-performance-and-webview2
-description: Architecture, invariants, and performance guardrails for ARA Assessment Flutter UI, vendored Windows WebView2 plugin (SSE2 swizzle, frame_dirty, 60 FPS cap, CDP gating), kiosk watchdog caching, and peak-load exam server resilience.
+description: Architecture, invariants, and performance guardrails for ARA Assessment Flutter UI, vendored Windows WebView2 plugin (Direct Native Child HWND, gated WebResourceRequested/CDP, native ExecuteScript, async Win32 threads), kiosk watchdog UIPI backoff & caching, and peak-load exam server resilience.
 ---
 
 # ARA Flutter Performance & WebView2 Optimization Playbook
 
-Use this skill whenever editing `lib/ui/webview_screen.dart`, `lib/services/kiosk_security_service.dart`, `lib/services/assessment_detector.dart`, `lib/services/file_logger.dart`, or the vendored `packages/flutter_inappwebview_windows/` plugin.
+Use this skill whenever editing `lib/ui/webview_screen.dart`, `lib/services/kiosk_security_service.dart`, `lib/services/assessment_detector.dart`, `lib/services/file_logger.dart`, `lib/services/supervisor_auth_service.dart`, `windows/runner/kiosk_hook.cpp`, or the vendored `packages/flutter_inappwebview_windows/` plugin.
 
 ---
 
 ## 1. Visual Parity Invariant (NON-NEGOTIABLE)
 
 Every performance optimization in `ara_desktop` MUST preserve 100% pixel-identical UI:
-- Desktop top bar: `height: 30`, `#2B2B2B` background, `Utilities`, `Refresh`, `Force Kamera`, and right-aligned `MODE UJIAN AKTIF` badge when in exam mode.
+- Desktop top bar: `height: 30`, `#2B2B2B` background, `Utilities` (native Win32 dark `TrackPopupMenuEx` on live Windows HWND), `Refresh`, `Force Kamera`, and right-aligned `MODE UJIAN AKTIF` badge when in exam mode.
 - Mobile top bar: `height: 44`, `#2B2B2B` background, `ARA Assessment` title + icon, Refresh, Force Kamera, Utilities, `EXAM` badge.
-- Overlays: Branded `ARA Assessment` loading overlay (`Memuat portal asesmen...`), offline/error overlay (`Gagal Membuka Halaman ARA Assessment`), security violation alert banner, Supervisor Dialog, Force Kamera dialog.
+- Overlays: Branded `ARA Assessment` loading overlay (`Memuat portal asesmen...`), offline/error overlay (`Gagal Membuka Halaman ARA Assessment`), elevated-window privacy curtain (`Sesi Ujian Dijeda Sementara`), security violation alert banner, Supervisor PIN/Panel dialog, Force Kamera dialog.
 
 ---
 
 ## 2. Client-Side Hot Paths & Invariants (DO NOT REGRESS)
 
-### A. Vendored `packages/flutter_inappwebview_windows` C++ Render Pipeline
-- **Why texture fallback stays ON**: `windows/CMakeLists.txt` intentionally keeps `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK ON` without `/arch:AVX2` so hybrid Intel+NVIDIA Optimus laptops do not blank-screen and non-AVX2 Celeron/Pentium laptops do not crash with `STATUS_ILLEGAL_INSTRUCTION`.
-- **SSE2 SIMD Swizzle (`swizzle.h`)**: `RGBA_to_BGRA_SSE2` uses `<emmintrin.h>` (universal on every x86-64 CPU since 2003, no `/arch:AVX2` needed) to convert 8/4 pixels per iteration (~4x faster than scalar portable fallback). Keep `info.has_sse2()` dispatch ahead of `RGBA_to_BGRA_portable`.
-- **Dirty-Frame Gating (`texture_bridge.h`, `texture_bridge.cc`, `texture_bridge_fallback.cc`)**: `frame_dirty_` is set only in `OnFrameArrived` and cleared after `CopyPixelBuffer` copies a frame. Do NOT remove this check — otherwise Flutter overlay repaints (progress bar, hover states, banners) trigger redundant full-frame D3D11 `CopyResource` + `Map` + CPU swizzle on unchanged pixels.
-- **60 FPS Capture Cap (`texture_bridge.cc`)**: Default `frame_duration_ = FrameDuration(1000.0 / 60.0)` prevents 120–240Hz displays from saturating CPU/GPU readback bandwidth on exam portals.
-- **CDP Gating (`in_app_webview.cpp`)**:
-  - Do NOT call `Network.enable` unconditionally (buffers every HTTP request/response over DevTools IPC).
-  - Gate `Fetch.enable` behind `if (settings && settings->useShouldOverrideUrlLoading)` so Windows (`useShouldOverrideUrlLoading: false`) does not pause every `Document` navigation for JSON parse + `Fetch.continueRequest`.
-  - Keep `put_IsStatusBarEnabled(FALSE)` and `ICoreWebView2Settings6::put_IsSwipeNavigationEnabled(FALSE)` enabled.
+### A. Vendored `packages/flutter_inappwebview_windows` Direct Native Child HWND Pipeline
+- **Why Direct Native Child HWND stays ON**: `windows/CMakeLists.txt` MUST keep `FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON` (and `FLUTTER_WEBVIEW_WINDOWS_USE_TEXTURE_FALLBACK OFF`). WebView2 renders directly inside its own Win32 child HWND hosted by `CustomPlatformView` with **ZERO** D3D11/DXGI/DirectComposition/GraphicsCapture/CPU pixel-copy overhead (`d3d11.dll`, `dxgi.dll`, `dcomp.dll` are completely absent from `flutter_inappwebview_windows_plugin.dll`). This works smoothly across Optimus dual-GPU laptops, VMs (WARP software renderer), Remote Desktop (RDP), and nonstop live webcam previews (`<0.04%` idle CPU).
+- **Native Overlay Coordination (`custom_platform_view.{cc,dart}`)**: Hide native child HWND(s) via `CustomPlatformViewController.setAllViewsVisible(false)` when Flutter overlays/dialogs open (`_syncWindowsWebViewVisibility()`), and track nested popups via `_popupViewIds` stack so overlays never clip under the child HWND. Skip `setNativeBounds` when geometry is unchanged and coalesce `_scheduleBoundsSync` per frame.
+- **`WM_WINDOWPOSCHANGED` Only (`in_app_webview_manager.cpp`)**: Do NOT hook `WM_MOVE`; only call `notifyParentWindowPositionChanged()` on `WM_WINDOWPOSCHANGED` when `(wp->flags & SWP_NOMOVE) == 0`.
+- **WebResourceRequested & CDP Gating (`in_app_webview.cpp`)**:
+  - Gate `AddWebResourceRequestedFilter(L"*", ALL)` + `add_WebResourceRequested` strictly inside `if (settings && settings->useShouldInterceptRequest)` so normal exam page loads suffer ZERO per-resource COM deferrals or header copies.
+  - Do NOT call `Network.enable` unconditionally; gate `Fetch.enable` + `Fetch.requestPaused` behind `useShouldOverrideUrlLoading`.
+  - Default page-world `evaluateJavascript` MUST use native `webView->ExecuteScript(...)` (passing `nullptr` callback when `!completionHandler`), bypassing CDP `Runtime.evaluate`.
+  - In `Runtime.consoleAPICalled`, drop `log`/`debug`/`info` in C++ BEFORE args serialization & Flutter IPC in Release (`#ifdef NDEBUG`), use non-throwing `nlohmann::json::parse(..., nullptr, false)`, and guard every async COM callback with `alive_` + revoke all 19 `EventRegistrationToken`s in `~InAppWebView()`.
+  - Cache `grantedPermissionOrigins_`, skip header iteration in `NavigationStarting` when `!useShouldOverrideUrlLoading`, and bound `navigationActions_` (`size() > 16`).
 
-### B. Dart PlatformView Cursor & Pointer IPC (`custom_platform_view.dart`)
-- **Cursor updates**: Must use localized `ValueNotifier<MouseCursor>` + `ValueListenableBuilder` around `MouseRegion`, NEVER full-widget `setState(() => _cursor = cursor)`.
-- **Hover throttling**: Coalesce `setCursorPos` hover IPC at ~60Hz (16ms interval) while flushing immediately on `onPointerDown` so clicks and drags stay pixel-accurate.
-- **Layout IPC dedup**: Skip duplicate `setSize` / `setPosition` platform calls when cached dimensions/offsets/scale have not changed.
+### B. Native Win32 Runner & Off-UI-Thread Execution (`windows/runner/kiosk_hook.cpp`, `main.cpp`)
+- **NEVER block the Win32 UI thread (`WH_KEYBOARD_LL` 300ms unhook hazard)**: `shellOpen` (via `WM_APP_SHELL_OPEN_RESULT` + `g_pendingShellOpenResults`) and `openWindowsCameraSettings` MUST run on background `std::thread`s with `CoInitializeEx`/`CoUninitialize`.
+- **Cache Dynamic Win32 Procs & Avoid Registry Churn**: Cache `uxtheme.dll` procs in static `GetUxThemeProcs()` (zero `LoadLibraryExW` refcount leaks), read-before-write in `WriteRegAllowString`, guard `std::cout` with `#ifndef NDEBUG`, and keep `dwmapi.dll`/`uxtheme.dll` strictly dynamic via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
 
-### C. `WebViewScreen` Widget Rebuild & Memory Boundaries (`lib/ui/webview_screen.dart`)
-- **Localized `ValueNotifier`s**: `_isLoadingNotifier`, `_loadProgressNotifier`, `_loadingElapsedSecondsNotifier`, `_hasErrorNotifier`, `_errorMessageNotifier` must stay scoped to `AnimatedBuilder` overlays (`_loadingOverlayListenable`, `_errorOverlayListenable`). NEVER call full-screen `setState` on `onProgressChanged` or 1s watchdog ticks.
-- **`AssessmentMode` Scoping**: Wrap ONLY the top bar in `ValueListenableBuilder<AssessmentMode>` (`_kioskService.modeNotifier`), never the entire `Scaffold` or `InAppWebView`.
-- **`RepaintBoundary` & Cached Config**: Isolate `_buildMainWebView()` in `RepaintBoundary` and cache `_cachedInitialUserScripts` / `_cachedInitialSettings` via `_ensureCachedWebViewConfig()`.
-- **Image Decoding**: Always set `cacheWidth`/`cacheHeight` (`144x144` loading overlay, `66x66` mobile top bar) on `assets/icon/app_icon.png` (544×544 source) to avoid oversized RGBA texture allocations.
-- **Console Log Filtering**: Keep `WebViewScreen.shouldLogWebViewConsole` active so production release builds only persist `ERROR`/`WARNING` WebView console messages to `FileLogger`.
+### C. `WebViewScreen` Widget Rebuild, Startup & Crypto Boundaries (`lib/ui/webview_screen.dart`, `supervisor_auth_service.dart`)
+- **Frame-1 WebView Mount**: Keep `_isWebViewEnvReady = true` on startup so Windows `InAppWebView` mounts immediately on Frame 1 (`1.76s` cold launch -> DOM ready) without waiting on a redundant async env probe.
+- **Localized `ValueNotifier`s**: Keep loading/progress/elapsed/error state scoped to dedicated listenables (`_topProgressListenable` with `_isLoadingNotifier` + `_loadProgressNotifier` only; `_loadingOverlayListenable`; `_errorOverlayListenable`) and scope `ValueListenableBuilder<AssessmentMode>` strictly to the top bar.
+- **`RepaintBoundary`, Cached Config & Image Bounds**: Isolate `_buildMainWebView()` in `RepaintBoundary`, cache `_cachedInitialUserScripts`/`_cachedInitialSettings`, keep `cacheWidth`/`cacheHeight` (`144x144`, `66x66`) on `app_icon.png`, and cancel `_autoRetryTimer` in `_reloadOrLoadTargetUrl()` and `dispose()`.
+- **Async PBKDF2-HMAC-SHA256 (`supervisor_auth_service.dart`)**: Offload `verifyPinAsync()` (`iterations > 5000`, i.e., 100k production PBKDF2) to `Isolate.run(...)` with preallocated `_sha256Fixed96` scratch buffers so PIN verification never stalls Flutter UI or `WH_KEYBOARD_LL`.
 
 ### D. Kiosk Watchdog, JS Detector, & Disk Logger
-- **Win32 Watchdog Cache (`kiosk_security_service.dart`)**: Reuse `_pidBuffer` (`calloc<DWORD>()`, freed in `dispose()`) and keep the allowed-`(HWND, PID, AssessmentMode)` fast-path cache with 10-tick (2s) defense-in-depth re-verification (`canSkipCachedAllowedWindow` / `recordAllowedWindowCache` / `resetWatchdogCache`).
-- **JS Detector (`assessment_detector.dart`)**: Keep `setStorageIfChanged` (diffed `localStorage.setItem`), debounced `MutationObserver` + `hashchange`/`popstate`, `document.hidden` skip, and 4s fallback interval.
-- **Disk Logger (`file_logger.dart`)**: Keep dirty-only 5s flush (`_hasPendingWrites`) and `maxDailyLogBytes` (5 MB) cap.
+- **Win32 Watchdog (`kiosk_security_service.dart`)**: Reuse `_pidBuffer` (`calloc<DWORD>()`), keep allowed-`(HWND, PID, Mode)` 10-tick cache, fetch `windowTitle` and `_isWindowOwnedByOwnProcess` lazily, and use native UIPI token-elevation detection + async `ShowWindowAsync`/`SendMessageTimeoutW` (immediate latch + 30s heartbeat + privacy curtain for elevated windows; bounded 1.5s retry cooldown for non-elevated windows).
+- **JS Detector (`assessment_detector.dart`)**: Deduplicate `evaluateUrl` by `(_lastEvaluatedUrl, _lastEvaluatedMode)`, guard `history.pushState` (`__araGuard`), keep diffed `localStorage.setItem`, debounced `MutationObserver`, `document.hidden` skip, 12s fallback interval, and one-shot `notifyDomReady()`.
+- **Disk Logger (`file_logger.dart`)**: Skip `original()` (`debugPrintThrottled`) in `kReleaseMode`, use an on-demand one-shot `Timer` (`_scheduleFlush()`) for zero idle wakeups, and keep `maxDailyLogBytes` (5 MB) cap.
 
 ---
 
 ## 3. Peak-Concurrency Exam Server Load Resilience
 
-1. **Zero Duplicate `/Violation/record` POSTs**:
-   - `_handleKioskViolation` uses the in-page JS bridge FIRST and checks `WebViewScreen.shouldSendDirectViolationFallback(jsBridgeSucceeded, isAppPaused)` before issuing a direct Dart `HttpClient` POST.
-   - Reuse pooled `_violationHttpClient` (closed in `dispose()`) instead of opening a fresh TLS handshake per violation.
-2. **No Thundering-Herd Retry Storms**:
-   - Use `WebViewScreen.computeAutoRetryDelay(attempt, jitterFraction)` (Attempt 1: 1.5s–3.0s; Attempt 2: 3.5s–6.0s randomized jitter) instead of fixed 800ms retries.
-3. **Graceful Slow-Server Initial Load**:
-   - Windows missing-`onLoadStart` fallback waits `3500ms` (not `1500ms`) so busy-server TLS/TTFB handshakes are not aborted and restarted mid-flight.
-   - Watchdog DOM probing only fires every 2nd tick (every 2s) once elapsed >= 6s.
+1. **Zero Duplicate `/Violation/record` POSTs**: JS-bridge-first single-flight fallback (`shouldSendDirectViolationFallback`) with pooled `_violationHttpClient`.
+2. **No Thundering-Herd Retry Storms**: Exponential backoff + randomized jitter (`WebViewScreen.computeAutoRetryDelay`) with cancellable `_autoRetryTimer`.
+3. **Graceful Slow-Server Initial Load**: Windows missing-`onLoadStart` fallback waits `>= 3500ms`; watchdog DOM probe runs every 2s once elapsed >= 6s.
 
 ---
 
 ## 4. Verification Checklist
 
 Run `powershell -ExecutionPolicy Bypass -File scripts/testing/run_all_tests.ps1` and verify:
-- `test/performance_optimization_test.dart` passes 100%.
-- `test/e2e/ara_ui_parity_visual_e2e_test.dart` confirms **0 extra WebView rebuilds** across mode transitions, loading/error toggles, and security alerts, with 100% identical visual checkpoints.
-- `fvm flutter build windows --release` compiles C++ plugin changes cleanly with zero errors.
+- `0` analyzer issues and all Unit + Integration tests (`performance_optimization_test.dart`, `security_hardening_test.dart`, etc.) pass 100%.
+- `test/e2e/ara_ui_parity_visual_e2e_test.dart` confirms **0 extra WebView rebuilds** with 100% identical visual checkpoints.
+- `scripts/build_windows.ps1` builds Release cleanly with ZERO `d3d11.dll`/`dxgi.dll`/`dcomp.dll` imports in `flutter_inappwebview_windows_plugin.dll` and zero `.env` in `Release\data\flutter_assets\`.

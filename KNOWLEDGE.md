@@ -40,17 +40,17 @@ ara_desktop/
 
 ---
 
-## 2. Performance & Load Architecture (Zero UI Change)
+## 2. Performance, Security & Load Architecture (Zero UI Change)
 
-| Area | Optimization Implemented | Impact |
+| Area | Optimization / Hardening Implemented | Impact |
 |---|---|---|
-| **Windows Frame Bridge (`swizzle.h`, `texture_bridge*.cc`)** | SSE2 SIMD `RGBA_to_BGRA_SSE2` (universal x86-64, no AVX2 required) + `frame_dirty_` deduplication + 60 FPS cap | Cuts Windows CPU/GPU pixel-buffer load by ~60–85% with zero cross-GPU blank-screen risk |
-| **Windows CDP Overhead (`in_app_webview.cpp`)** | Removed unconditional `Network.enable`; gated `Fetch.enable` on `useShouldOverrideUrlLoading`; disabled WebView2 status bar & swipe nav | Eliminates per-request CDP memory bloat and per-navigation Document pause round-trips |
-| **Windows Pointer IPC (`custom_platform_view.dart`)** | `ValueNotifier<MouseCursor>`, 16ms coalesced `setCursorPos`, cached size/position/scale | Eliminates full-tree cursor rebuilds & 1000Hz mouse hover IPC flooding |
-| **Widget Tree (`webview_screen.dart`)** | Localized `ValueNotifier`s for loading/progress/elapsed/error, top-bar-only `AssessmentMode` listener, `RepaintBoundary` + cached WebView settings/scripts, `cacheWidth`/`cacheHeight` on `app_icon.png`, release console log filtering | Zero full-screen rebuilds during page load, timer ticks, or mode transitions |
-| **Win32 Watchdog (`kiosk_security_service.dart`)** | Reused `Pointer<DWORD>` + allowed `(HWND, PID, Mode)` cache with 2s periodic re-verification + unified `_showSecurityAlert` timer | Eliminates ~90% of redundant `OpenProcess`/`QueryFullProcessImageName` kernel calls during Word/PPT essay work |
-| **In-Page JS & Disk Logs (`assessment_detector.dart`, `file_logger.dart`)** | Diffed `localStorage.setItem`, debounced `MutationObserver` + `document.hidden` skip + 4s fallback; dirty-only 5s log flush + 5 MB cap | Eliminates idle LevelDB & disk write churn |
-| **Exam Server Concurrency (`webview_screen.dart`)** | Single-flight JS-first violation reporting (Dart `HttpClient` fallback only on JS failure/paused app with connection reuse), `3500ms` initial-load grace, exponential backoff + jitter retries | Eliminates 2x duplicate `/Violation/record` POSTs and thundering-herd login retry storms |
+| **Windows WebView2 Pipeline (`CMakeLists.txt`, `custom_platform_view.*`)** | **Direct Native Child HWND (`FLUTTER_WEBVIEW_WINDOWS_USE_NATIVE_HWND ON`)** with ZERO D3D11/DXGI/DirectComposition/CPU pixel copies + native dark Win32 `TrackPopupMenuEx` for `Utilities` | Eliminates CPU/WARP/RDP/webcam rendering bottlenecks completely (`<0.04%` idle CPU, `106 MB` RAM) |
+| **Windows WebView2 C++ IPC & Lockdown (`in_app_webview.cpp`)** | Gated `AddWebResourceRequestedFilter` on `useShouldInterceptRequest`; native `ICoreWebView2::ExecuteScript` for page-world JS; dropped `log`/`debug`/`info` in C++ in Release; strict HTTPS+scheme allowlist; full 19-token cleanup | Cold launch -> DOM ready **1.76s**; zero per-resource COM deferral storms; zero OS URI protocol escapes |
+| **Native Win32 Runner (`main.cpp`, `kiosk_hook.cpp`)** | Offloaded `shellOpen` (`WM_APP_SHELL_OPEN_RESULT`) & camera settings to background `std::thread`s; UIPI token elevation check + async `ShowWindowAsync`/`SendMessageTimeoutW`; DLL search hardening; single-instance mutex; HKCU & env WebView2 scrubbing | Zero `WH_KEYBOARD_LL` 300ms unhook risk; zero elevated-window flicker/hangs; zero `--remote-debugging-port` or DLL sideloading |
+| **Release Security & Supervisor Auth (`env_config.dart`, `supervisor_auth_service.dart`)** | Removed `.env` from Release assets; compile-time PBKDF2-HMAC-SHA256 PIN (`Isolate.run` + monotonic lockout, strictly `Ctrl+Shift+Alt+F12`, fail-closed disabled when unprovisioned); drive-root anchored `_essayWhitelist` paths | Eliminates `.env` tampering, unauthenticated panel bypass, spoofed helper exes, and UI stalls during PIN verification |
+| **Widget Tree (`webview_screen.dart`)** | Frame-1 WebView mount; localized `ValueNotifier`s (`_topProgressListenable`, overlays), top-bar-only `AssessmentMode` listener, `RepaintBoundary`, `cacheWidth`/`cacheHeight`, non-blocking `Force Kamera` without UAC freeze | Zero full-screen rebuilds; zero 15s Group Policy camera freeze; 100% visual UI parity |
+| **In-Page JS & Disk Logs (`assessment_detector.dart`, `file_logger.dart`)** | Deduplicated `evaluateUrl`, `__araGuard` history hook, diffed `localStorage`, 12s fallback poll, one-shot `notifyDomReady()`; Release skips `debugPrintThrottled` + on-demand one-shot log flush Timer | Zero idle periodic wakeups; 8 total log lines on cold launch |
+| **Exam Server Concurrency (`webview_screen.dart`)** | Single-flight JS-first violation reporting (pooled `HttpClient` fallback only on JS failure/paused app), `3500ms` initial-load grace, cancellable jittered exponential backoff | Eliminates 2x duplicate `/Violation/record` POSTs and thundering-herd login retry storms |
 
 ---
 
